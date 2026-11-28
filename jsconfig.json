@@ -9,6 +9,6 @@
     "skipLibCheck": true,
     "lib": ["ES2022", "DOM", "DOM.Iterable"]
   },
-  "include": ["src/**/*.js", "src/types.d.ts"],
-  "exclude": ["src/vendor"]
+  "include": ["web/**/*.js", "web/types.d.ts"],
+  "exclude": ["web/vendor"]
 }

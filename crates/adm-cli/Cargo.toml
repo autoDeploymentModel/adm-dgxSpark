@@ -1,0 +1,18 @@
+[package]
+name = "adm-cli"
+version.workspace = true
+edition.workspace = true
+description = "ADM-BE command line"
+
+[[bin]]
+name = "adm"
+path = "src/main.rs"
+
+[dependencies]
+adm-core = { path = "../adm-core" }
+adm-server = { path = "../adm-server" }
+clap = { version = "4", features = ["derive"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "blocking"] }
+rand = "0.8"
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }

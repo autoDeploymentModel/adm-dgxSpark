@@ -2,11 +2,11 @@
 
 # ADM-BE
 
-**Automatic Deployment Model — DGX Spark 专用的大模型一键部署与管理桌面应用**
+**Automatic Deployment Model — DGX Spark 专用的大模型一键部署与管理工具（单二进制 + Web 控制台）**
 
 把 vLLM / SGLang 复杂的容器启动指令做成图形界面：选模型 → 点下载 → 点启动，全程断点续传、国内镜像加速、集群一键直连部署，让 GB10（DGX Spark / 128G 统一内存）的推理部署从「敲命令调参数」变成「点几下」。
 
-![Tauri](https://img.shields.io/badge/Tauri-2.11.2-FFC131?style=flat-square&logo=tauri)
+![Binary](https://img.shields.io/badge/Binary-single%20adm-blue?style=flat-square)
 ![Rust](https://img.shields.io/badge/Rust-2021_edition-000000?style=flat-square&logo=rust)
 ![Docker](https://img.shields.io/badge/Engine-vLLM%20%7C%20SGLang%20%7C%20ComfyUI-2496ED?style=flat-square&logo=docker)
 ![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-blue?style=flat-square)
@@ -33,7 +33,7 @@ ADM-BE 是一个 **DGX Spark（GB10 / sm_121）专用**的本地大模型部署�
 - **启动即预热** — 引擎就绪后自动跑一组长短不一的请求，把首轮 JIT 编译前移，消除「启动后第一轮卡顿」
 - **统一日志** — 模型 / 容器输出按 `[时间] [级别] [标签] 内容` 落盘，设置页「运行日志」可查
 
-轻量高效：Tauri 2 壳 + 原生 HTML/CSS/JS 前端（无框架、无打包工具），Rust 后端负责下载、容器编排、SSH 与本地服务。
+轻量高效：**单个 Rust 二进制**（axum HTTP + SSE）内置 Web 控制台，前端为原生 HTML/CSS/JS（无框架、无打包工具）；无 GUI 依赖，浏览器打开即可操作，适合无头 DGX 主机。
 
 ---
 
@@ -103,37 +103,39 @@ ADM-BE 是一个 **DGX Spark（GB10 / sm_121）专用**的本地大模型部署�
 
 | 依赖 | 版本 | 说明 |
 | --- | --- | --- |
-| [Rust](https://www.rust-lang.org/tools/install) | stable | Tauri 后端编译 |
-| [Node.js](https://nodejs.org/) | 22+ | 前端工具链 |
+| [Rust](https://www.rust-lang.org/tools/install) | stable | 编译 `adm` 单二进制 |
+| [Node.js](https://nodejs.org/) | 22+ | 仅用于 `pnpm typecheck`（前端零构建） |
 | [pnpm](https://pnpm.io/) | 9+ | 包管理器（**不要使用 npm / yarn**） |
 | Docker | 任意近期版本 | 全部推理引擎以容器运行 |
 
-> Windows 还需安装 [Visual Studio C++ 生成工具](https://visualstudio.microsoft.com/visual-cpp-build-tools/)（MSVC）；Linux 需 Tauri 系统依赖（webkit2gtk-4.1、ayatana-appindicator3、librsvg2 等）。
+> 前端不参与编译：`web/` 由 `include_dir!` 编译期内嵌。开发时加 `--web-dir web` 从磁盘读取，改完刷新浏览器即可。
 
 ### 开发调试
 
 ```bash
 pnpm install
-pnpm tauri:dev        # 热重载开发模式
-pnpm typecheck        # 前端类型检查（tsc --noEmit）
+cargo run -p adm-cli -- serve --web-dir web     # http://127.0.0.1:7788
+cargo test --workspace                          # Rust 单测
+pnpm typecheck                                  # 前端类型检查
 ```
-
-前端为原生 HTML/CSS/JS（无框架、无打包工具），源码在 `src/`，视图为独立 ES 模块（`src/views/*.js`）；Rust 后端在 `src-tauri/src/`。
 
 ### 生产构建
 
 ```bash
-pnpm tauri:build            # 当前平台
-pnpm tauri:build:windows    # Windows x64（NSIS 安装包）
-pnpm tauri:build:linux      # Linux x64（deb）
-pnpm release:windows        # Windows 构建 + 自签名一条龙
+cargo build --release -p adm-cli                # 产物 target/release/adm
 ```
 
-产物位于 `src-tauri/target/<target>/release/bundle/`。
+### 运行
+
+```bash
+adm serve                        # 默认 0.0.0.0:7788，首启生成 token（adm token 查看）
+adm doctor                       # 环境自检（docker / GPU / 端口 / 权限）
+adm service install              # 生成 systemd 单元（Linux，需 root）
+```
 
 ### CI 自动发布
 
-`.github/workflows/build.yml`：推送 `v*` 标签即构建并发布 GitHub Release —— Windows x64（NSIS，自签名）、Ubuntu x64 与 arm64（各 `.deb`）。
+`.github/workflows/build.yml`：推送 `v*` 标签即构建并发布 GitHub Release（Ubuntu x64 / arm64，各出 `adm-<版本>-<target>.tar.gz`）。
 
 ```bash
 git tag v1.0.7

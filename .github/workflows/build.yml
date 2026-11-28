@@ -19,14 +19,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Ubuntu x64 (.deb)
           - platform: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
-            bundles: deb
-          # Ubuntu arm64 (.deb，ARM64 原生 runner)
           - platform: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-            bundles: deb
 
     runs-on: ${{ matrix.platform }}
     permissions:
@@ -46,46 +42,36 @@ jobs:
       - name: Rust cache
         uses: swatinem/rust-cache@v2.9.1
         with:
-          workspaces: src-tauri -> target
+          workspaces: '.'
 
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v6.0.8
+      - name: Test
+        run: cargo test --workspace --target ${{ matrix.target }}
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v5
-        with:
-          node-version: 22
-          cache: pnpm
+      - name: Build release binary
+        run: cargo build --release -p adm-cli --target ${{ matrix.target }}
 
-      - name: Install frontend dependencies
-        run: pnpm install
-
-      # Linux 需要 Tauri 2 的系统依赖（webkit2gtk-4.1 等）
-      - name: Install Linux system dependencies
-        if: startsWith(matrix.platform, 'ubuntu')
+      - name: Package (tar.gz)
         run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            build-essential \
-            curl \
-            wget \
-            file \
-            libxdo-dev \
-            libssl-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev \
-            patchelf \
-            libfuse2
+          set -euo pipefail
+          VERSION=$(awk -F'"' '/^version = /{print $2; exit}' Cargo.toml)
+          BIN=target/${{ matrix.target }}/release/adm
+          strip "$BIN" || true
 
-      - name: Build Tauri app
-        uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          mkdir -p dist/stage/usr/bin
+          cp "$BIN" dist/stage/usr/bin/adm
+          tar -C dist/stage -czf "dist/adm-${VERSION}-${{ matrix.target }}.tar.gz" usr
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
         with:
-          tagName: v__VERSION__
-          releaseName: 'ADM-BE v__VERSION__'
-          releaseDraft: false
+          name: adm-${{ matrix.target }}
+          path: dist/*.tar.gz
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: ADM-BE ${{ github.ref_name }}
+          files: dist/*.tar.gz
+          draft: false
           prerelease: false
-          # 每个平台只产出指定格式的包：Windows x64-setup.exe / Ubuntu x64+arm64 (.deb)
-          args: --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}

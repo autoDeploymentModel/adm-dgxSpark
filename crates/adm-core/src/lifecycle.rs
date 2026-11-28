@@ -1,0 +1,63 @@
+//! 进程退出清理：从原 `src-tauri/src/lib.rs` 的 `cleanup_processes` 迁入。
+//! 入口改为 SIGINT/SIGTERM（见 adm-cli），幂等。
+
+use crate::ctx::Ctx;
+
+/// 清理所有子进程（模型 / 容器）。幂等，重复调用安全。
+pub fn cleanup_processes(ctx: &Ctx) {
+    // 强杀记录中的模型/SD 进程（整棵进程树）
+    let pid_opt = ctx.running_process.lock().ok().and_then(|l| *l);
+    if let Some(pid) = pid_opt {
+        crate::common::utils::platform::kill_process_tree(pid);
+    }
+
+    // 推理引擎容器：多机 rank-0 先清理远端节点，再删本机容器
+    let container_opt = ctx.running_container.lock().ok().and_then(|l| l.clone());
+    if let Some(container) = container_opt {
+        if container.ends_with("-rank-0") {
+            if let Ok(json) = std::fs::read_to_string(&ctx.paths.config) {
+                if let Ok(parsed) = serde_json::from_str::<crate::common::types::Settings>(&json) {
+                    let mn = parsed.multi_node_args;
+                    let key: Option<String> = if mn.ssh_key_path.trim().is_empty() {
+                        None
+                    } else {
+                        Some(mn.ssh_key_path.trim().to_string())
+                    };
+                    // 远端容器名与运行中容器同源（<base>-rank-<i>，兼容 vLLM / SGLang 两种前缀）
+                    let base = container.strip_suffix("-rank-0").unwrap_or(&container);
+                    for (i, node) in mn.nodes.iter().enumerate().skip(1) {
+                        if node.is_self {
+                            continue;
+                        }
+                        let c = format!("{}-rank-{}", base, i);
+                        let script = crate::common::ssh::stop_container_script(&c);
+                        let _ = crate::common::ssh::ssh_run_blocking(
+                            &node.ip,
+                            &node.ssh_user,
+                            node.ssh_port,
+                            key.as_deref(),
+                            &script,
+                            std::time::Duration::from_secs(3),
+                        );
+                    }
+                }
+            }
+        }
+        let _ = crate::common::utils::platform::docker_cmd()
+            .args(["stop", "-t", "3", &container])
+            .output();
+        let _ = crate::common::utils::platform::docker_cmd()
+            .args(["rm", "-f", &container])
+            .output();
+    }
+
+    // 兜底：按进程名清理任何残留的 llama-server 子进程
+    #[cfg(target_os = "windows")]
+    {
+        crate::common::utils::platform::kill_process_by_name("llama-server.exe");
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        crate::common::utils::platform::kill_process_by_name("llama-server");
+    }
+}

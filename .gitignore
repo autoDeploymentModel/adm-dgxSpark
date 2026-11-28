@@ -40,3 +40,7 @@ codely*
 *.pdb
 c/
 mem-log
+
+# build output
+target/
+dist/

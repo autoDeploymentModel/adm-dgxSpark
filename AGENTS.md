@@ -1,85 +1,96 @@
 # ADM-BE — Agent 指南
 
-## 开发命令（始终使用 `pnpm`，不要用 `npm`/`yarn`）
-- `pnpm tauri dev` — 热重载开发模式
-- `pnpm tauri build` — 生产构建
-- `pnpm tauri clean` — 清理构建产物
-- `pnpm tauri:build:windows` / `pnpm tauri:build:linux` — 指定平台构建（无 macOS 脚本）
-- `pnpm typecheck` — 前端类型检查（tsc --noEmit，只检查不产出，改完前端必跑）
+无 GUI 的单二进制 `adm`：进程内跑 axum HTTP 服务，浏览器访问 `http://<host>:7788` 使用全部功能；CLI 子命令覆盖运维动作。前端为原生 HTML/CSS/JS ESM（无框架、无打包器）。
 
-> 注意：`pnpm typecheck` 依赖 typescript 平台二进制包；若报 "Executable not found"（pnpm 软链断裂），需重建 `node_modules/.pnpm/typescript@<ver>/node_modules/@typescript/typescript-win32-x64` 的 junction 指向 `.pnpm/@typescript+typescript-win32-x64@<ver>` 目录。
+## 开发命令（包管理器一律用 `pnpm`）
 
-## 架构
-- **Tauri 2.11.2** + Rust 后端 + **原生 HTML/CSS/JS**（无框架、无打包工具）。
-  所有前端源码在 `src/` 目录下，作为 `frontendDist` 原样提供。
-- **推理引擎 = vLLM（缺省）/ SGLang（按模型清单 `engine` 字段选择，Docker 部署）**：vLLM 走 `eugr/spark-vllm` fork；SGLang 走 `engine_image` 指定的镜像（如 `lmsysorg/sglang:*`），llama.cpp 方案已移除。模型以 **HF safetensors 目录**（`models/<model_id>/`，含 `.done` 完成标记）下载，`start_model` 检测目录模型后按引擎分发（`engine: "sglang"` → `start_sglang_docker`：`docker run ... <镜像> python3 -m sglang.launch_server --model-path <挂载> --host 0.0.0.0 --port <port>`；否则 → `start_vllm_docker`：`docker run ... <镜像> vllm serve ...`）。**镜像由远程 model.json 的 `engine_image`（优先；为空回退 `vllm_image`）唯一指定**（每模型独立配置，本地不再保留硬编码兜底；均缺失直接拒绝启动）。容器内 host 固定 `0.0.0.0`（端口映射必需），端口沿用设置页（默认 8000）。就绪信号：vLLM = stdout `Application startup complete` / `Starting vLLM API server` / `Uvicorn running on`；SGLang = stdout `The server is fired up and ready to roll!`（SGLang 的 uvicorn 行早于完全就绪，不可沿用 vLLM 信号）。停止/退出走 `docker stop/rm` + 杀进程兜底（容器名 `adm-vllm-<model>` / `adm-sglang-<model>`）。完整流程见 `doc/vllm-deployment.md`。
-- **单窗口 SPA（单页应用）** + hash 路由：
-  - `index.html`（外壳）含 `#view-root` 容器、底部硬件栏与导航。
-  - 3 个视图（`model_list` / `settings` / `test`）各自为独立 **ES 模块**（`src/views/*.js`），默认导出 `{ template, mount(root, params), unmount() }`。模型运行后「查看模型」直接用系统浏览器打开 WebUI（`window.openUrl`），不再有 chat 视图。
-  - `index.html` 通过动态 `import()` 异步加载视图模块，把 `template`（含 `<style>` 的 HTML 字符串）注入 `#view-root`，调用 `mount`/`unmount` 管理生命周期。
-- **机型适配**：首页顶部「适配机型」下拉（选项从 `model_support_devices` 收集去重，localStorage 记住选择，存 `S().currentDeviceFilter`），模型列表按机型过滤（空数组 = 全机型可用）；机型选择随 `start_model` 的 `device` 参数传入 Rust，当前适配 `dgx-spark-128G`。
-- CSS/JS **内联**在每个视图模块的 `template` 字符串或模块函数内，保持零运行时依赖。
-- **样式隔离约定**：全局 reset（`* {}`）与 `body` 样式只由 `index.html` 壳层提供，视图内不得重复定义；视图选择器带视图前缀（`settings-*` 等）；视图内元素 id 不得与壳层 id（`app` / `view-root` 等）重复。
-- **类型检查**：`jsconfig.json` 开启 `checkJs`，全局类型声明在 `src/types.d.ts`；历史视图暂以 `// @ts-nocheck` 豁免，新代码不得新增此标记（用 JSDoc 注解）。未配置 linter、formatter 或测试框架。
+```bash
+cargo run -p adm-cli -- serve --web-dir web   # 开发模式（前端从磁盘读，刷新即生效）
+cargo build --release -p adm-cli              # 产物 target/release/adm
+cargo test --workspace                        # Rust 单测（含 test_ui 代理/SSE timings）
+pnpm typecheck                                # 前端类型检查（jsconfig + checkJs，改完必跑）
+adm doctor                                    # 环境自检（docker / GPU / token / 残留容器）
+```
 
-## IPC 注意事项（重要）
-- SPA 运行在 Tauri 主窗口内，**直接**调用 `window.__TAURI__.core.invoke` / `.event.listen`，无需 `postMessage` 代理。
-- `index.html` 初始化时把 `window.__adm_invoke` / `window.__adm_listen` 暴露给所有视图模块；视图模块通过这两个全局引用调用 IPC。
-- **事件监听必须在 `index.html` 全局层注册（`init()` 中一次注册、永不释放）**，不得在视图模块 `mount`/`unmount` 中注册/释放。原因：视图切换时 `unmount` 会释放监听，导致切页期间事件丢失、状态不同步。全局监听只更新 `window.__adm_state`，再通过 `currentView.handleTauriEvent(type, payload)` 转发给当前视图做 DOM 更新（视图未挂载时静默跳过）。视图模块默认导出需包含 `handleTauriEvent` 方法。
-- **共享状态** `window.__adm_state`（systemInfo / runningModelId / modelList / currentDeviceFilter 等）跨视图共享，切换不丢。
-- 视图 `mount` 时 `listen()` 保存 unlisten 句柄，`unmount` 时统一调用以防事件重复绑定（泄漏）。
-- 子页面 → 父窗口导航：使用 `location.hash = "#/list"` 等 hash 路由。
+## 工程结构
 
-## Rust 后端（`src-tauri/src/`）
-| 模块 | 关键命令 |
-|--------|-------------|
-| `index.rs` | `get_system_info`, `check_update`（远程 `d/update.json`，无 llamacpp 逻辑） |
-| `model_list.rs` | `fetch_model_list`, `scan_local_models`, `scan_part_files`, `download_model`（多文件目录下载）, `start_model`（目录模型 → vLLM `start_vllm_docker` / SGLang `start_sglang_docker` / 多机 `start_multi_node`（双引擎））, `stop_model`（docker stop/rm）, `delete_local_model` |
-| `settings.rs` | `save_settings`（直接写入 + `sync_all` 刷盘，持久化 `vllm_args` / `multi_node_args`）, `load_settings`, `get_app_version`, `multi_node_probe`（SSH 探活）, `push_image_to_remote`（流式镜像同步） |
-| `test_ui.rs` | `start_test_ui` / `stop_test_ui`（内置模型测试页：本机 llama-ui 静态服务 + `/props` 兼容层 + `/v1/*` 流式代理） |
+```
+crates/adm-core/    业务逻辑（docker / ssh / 下载 / 模型管理），不依赖 axum/clap
+  src/lib.rs        VERSION = workspace 版本
+  src/ctx.rs        Ctx（state + paths + EventBus），Deref<Target=AppState> 兼容历史字段访问
+  src/lifecycle.rs  cleanup_processes（SIGINT/SIGTERM 时停容器/杀进程树）
+  src/pages/        index / hardware / model_list / settings / dgx_deploy / comfyui
+crates/adm-server/  axum：静态资源、RPC、SSE、鉴权、test_ui 同源代理
+crates/adm-cli/     bin `adm`（clap）：serve / status / model / config / logs / doctor / token / service
+web/                前端源码（index.html + views/*.js + i18n.js + api.js + types.d.ts），include_dir 内嵌
+doc/                规格与方案文档
+scripts/docker/     ComfyUI/镜像构建脚本（不参与编译）
+```
 
-## 关键注意事项
-- **vLLM 镜像**：由远程 model.json `vllm_image` 字段唯一指定（如 `ghcr.io/spark-arena/dgx-vllm-eugr-nightly-b12x:2026082301`），本机不再保留默认兜底。**镜像拉取统一在模型下载阶段完成**——`download_model` 下完模型文件（写 `.done`）后自动调 `pull_docker_image` 拉镜像（已存在则跳过）；`start_vllm_docker` / `start_multi_node` 启动时只做 `check_docker_env`（CLI/daemon/GPU 预检 + `docker image inspect` 校验），镜像缺失直接报「请回到模型列表重新点击下载触发拉取」，**不在启动时拉镜像**。镜像缺失场景：用户 `docker rmi` 误删、镜像被 Docker 清理、模型清单新增镜像未拉。本应用对接的是 `eugr/spark-vllm-docker` 社区 fork（专门针对 DGX Spark / GB10 sm12x 优化）；**当 `vllm_image` 为该 fork 定制镜像时不要去查官方 vLLM 文档作为参数权威**（fork 含大量自定义）；当 `vllm_image` 为 vLLM 官方镜像时应以 `docs.vllm.ai` 与镜像内 `vllm serve --help` 为准——fork 含大量自定义（多机模式严格对齐 fork `launch-cluster.sh exec_no_ray_cluster`：head/worker 容器均跑 `sleep infinity`，先给每个 worker 派发 `vllm serve --headless --distributed-executor-backend mp --nnodes N --node-rank R --master-addr <head_ip> --master-port <port>`，最后 head 起完整 `vllm serve ...`（同参数但 node-rank 0、无 --headless）并等待所有 rank join；绝对不能用 `--distributed-executor-backend ray`（fork 镜像 pydantic 校验 nnodes>1 只允许 mp/uni/external_launcher）；`--speculative-config {method:dflash|dspark,...}`、`--attention-config` / `--reasoning-config` / `--compilation-config` JSON 配置、`--load-format instanttensor`、`--dspark-noise-token-id` 等 hf-overrides、`--default-chat-template-kwargs.*` 等），upstream vLLM 不直接兼容这些自定义入口与参数。升级镜像版本只改 model.json；切到 upstream vLLM 时需同步调整 `start_multi_node` 多机启动方式。
-- **启动防重（重复点击）**：`start_model` 入口 `AppState.start_in_progress` 互斥（`try_begin_start` + `StartGuard` Drop 覆盖所有返回路径），重复/并发调用直接报「模型正在启动中」；前端 `src/views/model_list.js` 另有 `startBusy` 标志 + 点击瞬间置灰按钮。原因：重复启动会把同一台机器上的 head 拉起两次，两个实例都当 node-rank 0 抢分布式 master 端口 → `EADDRINUSE`（日志特征：出现两份 `DP group leader: node_rank=0 ...（local）`、两个 worker 都 `rank=0`）。另：`renderModelTable` 在视图未挂载（`#model-grid` 不存在）时静默返回，避免 `TypeError: null is not an object (evaluating 'grid.innerHTML = ""')` 盖住真实错误；前端置位 `startBusy` 必须放在所有早退分支之后（早退在 `try/finally` 之外，先置位会让本页启动永久卡死）。多机 master 端口 `dist_init_port` 的「0 视为未设置」在**类型边界**归一（`common/types.rs` 的 `#[serde(deserialize_with = "de_dist_init_port")]`，字段缺失走 `default = "default_dist_init_port"`，默认 9090），读取方（`load_settings` / `load_multi_node_config` / DGX 直连写回）不再各自兜底；`validate_multi_node` 保留 0 校验仅作防御，单测见 `common/types.rs::tests::multi_node_dist_init_port_normalized`。
-- **Qwen3.8-Flash-Next（RadixArk NVFP4）必须用 PLE 补丁镜像**：该 checkpoint 的 51B n-gram/PLE 表是「FP8 分片 + 全局 weight_scale」布局（`text_config.ple_embedding_dtype=float8_e4m3fn`，quant config 中 `*.ple.*` 被 exclude），而原版 `vllm/vllm-openai:qwen38-flash-next` 镜像的 PLE 解析器只对“全量 FP8 序列化”checkpoint 启用 FP8 PLE，加载时 `ngram_embedding.weight_scale` 无处安放，直接报 `ValueError: There is no module or parameter named 'ngram_embedding.weight_scale' in Qwen3_8FlashNextNGramEmbedding`（随后 EngineCore 初始化失败、整个 vLLM 退出）；`PLE_FORCE_FP8=1` 只有在镜像内含 PLE 解析补丁（社区 mod `patch-qwen38-nvfp4`）时才生效，所以该模型的 `vllm_image` 必须是补丁镜像（现为 `vllm-qwen38-fn-ple:20260828`），多机时每个节点都要有该镜像；重建补丁镜像可用原版镜像 + PLE FP8 解析补丁（HF `RadixArk/Qwen3.8-Flash-Next-NVFP4` discussions #2 有可直接用的 Dockerfile）。
-- **启动参数权威源（按镜像来源选择）**：`vllm_image` 为 spark-arena/eugr 定制镜像（`ghcr.io/spark-arena/dgx-vllm-eugr-nightly-*`，含 eugr 启动参数体系：`b12x` / `B12X_MLA_SPARSE` / `dflash` / `dspark` / `instanttensor` 等）→ 权威为 `https://github.com/eugr/spark-vllm-docker`（README + `recipes/` 配方 + `mods/` 补丁说明 + `examples/` 启动脚本）；为 vLLM 官方镜像（`vllm/vllm-openai:*` 等 docker.io 官方命名空间）→ 权威为 vLLM 官方文档 `https://docs.vllm.ai`，最终以镜像内 `vllm serve --help` 的 choices 为准——官方不同版本参数命名可能不同（如 `--linear-backend flashinfer_b12x`（旧版本）vs `b12x`（新版本）、官方 `FLASHINFER_MLA_SPARSE_SM120` vs fork 的 `B12X_MLA_SPARSE`），镜像参数的合法值以实际运行镜像为准。
-- **镜像 ENTRYPOINT 必须清空**：`vllm_image` 只是镜像名；单机 `start_vllm_docker` 与多机 head/worker 保活容器都以 `--entrypoint=` 清空镜像自带 ENTRYPOINT 后再追加自持命令（`vllm serve ...` / `sleep infinity`）。否则遇到自带 ENTRYPOINT 的镜像（如官方 vllm/vllm-openai 系 `["vllm","serve"]`）命令会被拼进 ENTRYPOINT：单机变 `vllm serve vllm serve ...`、head 保活变 `vllm serve sleep infinity`（把 sleep 当模型名）、bash 型 ENTRYPOINT 报 `bash: line 1: vllm: command not found`。
-- **模型下载（两种清单格式）**：`model_download_files` 条目为完整文件 URL → 逐文件 `.part` 续传（所有 `huggingface.co` 自动替换为 `hf-mirror.com`；设置页「代理」开启时跳过镜像替换直接用源链接）；条目为 HF 仓库 ID（形如 `org/name`，如 `local-inference-lab/GLM-5.3-Flash-NVFP4-Spark`）→ **hfd.sh 整仓下载**（`hfd_download_repo`）：首次自动从 `https://hf-mirror.com/hfd/hfd.sh` 下载工具到 `<data>/hfd.sh`（chmod 755，全局复用），未配代理时 `HF_ENDPOINT=https://hf-mirror.com`（配代理则直连 huggingface.co 并注入代理 env），执行 `bash hfd.sh <repo> --local-dir <models>/<id>`，进度基准取 HF API 文件清单（`/api/models/<repo>?blobs=true`，不可达时退回 hfd 自带 `.hfd/manifest`），按**字节**加权折算（已完成文件计全量；进行中文件按已分配块数折真实落盘字节——aria2 多段并行写盘时文件长度会瞬间逼近全量、不能只看长度，`.aria2` 控件存在即视为未完成）→ 续传时进度从上次中断处继续显示而不是停在 0%，事件带 `speed` 供页面显示速度；取消杀整个进程组（`process_group(0)` + `kill -<pgid>`，连带 aria2c/wget），成功写 `.done` 后统一走 `finish_model_download` 拉镜像。`scan_local_models` 跳过 `.aria2` 控件与点开头文件；前端仓库 ID 格式以 `.done` 标记判定「已下载」。设置页「代理」Tab（`Settings.proxy_url`，如 `http://127.0.0.1:1080`）配置后，模型文件下载走该代理（reqwest 客户端附 `Proxy`）；docker pull 子进程另注入代理 env 兜底，标准 dockerd 需 daemon.json `proxies` 才生效——设置页「代理」→「保存并重启 Docker」（复用镜像加速面板的提权安装/重启链路，`save_docker_proxy_config`）。
-- **vLLM 参数**：设置页「模型启动参数」面板配置 `vllm_args`（shm_size / tp / gpu-memory-utilization / quantization / kv-cache-dtype / distributed-executor-backend / load-format / block-size / tokenizer-mode / 推理 & 工具 parser / trust-remote-code / enable-auto-tool-choice / max-num-seqs / max-num-batched-tokens / `extra_args` 每行 `key=value` 追加 `--key value` / `extra_env` 每行 `KEY=VALUE` 注入 `-e`），仅非空/非默认值拼入命令。**参数权威文档按镜像来源选择**：spark-arena/eugr 定制镜像 → 权威为 `https://github.com/eugr/spark-vllm-docker`（fork 的 README / recipes / examples，不要去查 docs.vllm.ai）；vLLM 官方镜像 → 权威为 `https://docs.vllm.ai` 且以镜像内 `vllm serve --help` choices 为准（不同版本命名不同，如 `flashinfer_b12x` / `b12x`、`FLASHINFER_MLA_SPARSE_SM120` / `B12X`（fork 新版镜像已将旧名 `B12X_MLA_SPARSE` 重命名为 `B12X`，speculative-config 内 `attention_backend` 同步改用 `B12X`，旧名在新镜像直接 ValidationError）。设置页下拉选项必须与当前镜像支持的能力完全一致，新增/变更参数前先看对应权威源的最新 recipe / 文档。
-- **多机集群硬规则**（对齐 fork `launch-cluster.sh`）：
-  - **不要** 在 `vllm serve` 命令里手动加 `--distributed-executor-backend`、`--nnodes`、`--node-rank`、`--master-addr`、`--master-port`、`--headless`——本应用 `start_multi_node` 已在命令尾部追加这些参数；用户把它们写进 `vllm_flags` / `extra_args` 反而会被后追加的同名参数覆盖导致行为异常（vLLM 后值生效）。
-  - fork 多机为 no-Ray 后端（`--distributed-executor-backend mp` + worker `--headless`）；本应用严格走 fork no-Ray 模式，**不要用 `--distributed-executor-backend ray`**（镜像校验 nnodes>1 时 ray 直接崩）。
-  - `--tensor-parallel-size / -tp` 由 launch-cluster 自动从 active 节点数派生；本应用多机 TP 固定等于 `n_nodes`，不要让用户在 `vllm_flags` 里覆盖。
-- **模型清单 `vllm_flags` / `vllm_env` / `vllm_extra_mounts`**：`RemoteModel` 可带 fork 官方推荐启动参数数组（每条 `--key value` 或 `--flag`；值含空格的多值参数按空白拆为多个 argv，如 `--cudagraph-capture-sizes 1 2 3 4 6 8 12`，以 `{`/`[` 开头的 JSON 值保持整体传递，如 `--speculative-config {...}`），启动时最后追加、优先级最高（可覆盖设置页同名参数，vLLM 后值生效），经前端 `start_model` 的 `vllmFlags` 透传；`vllm_env` 为容器环境变量数组（每条 `KEY=VALUE`，如 `VLLM_USE_AOT_COMPILE=1`），注入 docker `-e`，同名键优先级高于设置页 `extra_env`（与 vllm_flags 语义一致），单机 `start_vllm_docker` 与多机 `build_common_docker_prefix`（head/worker 容器）均生效，经前端 `vllmEnv` 透传；`vllm_extra_mounts` 为附加挂载的 model_id 列表（如投机解码 drafter 权重），启动时逐条 `-v <models>/<id>:/models/<id>:ro`（单机 + 多机 head 本地校验 `.done`，worker 经 `probe_remote_extra_mounts` 远端探活，缺失直接报「请先下载/同步」），`vllm_flags` 里引用路径写容器内 `/models/<id>`；缺省/空列表时 docker 参数与历史完全一致，对其他模型零影响。示例见 `doc/model.json`（DeepSeek-V4-Flash DGX Spark 配方 + Ornith-1.5-35B-A3B qwen3.5-moe 配方 + GLM-5.3-Flash tonyd2wild 补丁镜像配方：`ghcr.io/tonyd2wild/vllm-glm53-flash:sm121-v8`（MTP-4 稳定）/ `:sm121-v11-dflash2`（DFlash2，配 `vllm_extra_mounts: ["GLM-5.3-Flash-DFlash2-Draft"]` + `--speculative-config {method:dflash,model:/models/GLM-5.3-Flash-DFlash2-Draft,num_speculative_tokens:7}`）——GB10/SM121 专用补丁镜像，官方 day-0 镜像 `vllm/vllm-openai:glm53-flash-arm64-cu130` 在 GB10 上多种崩溃勿用；镜像专属硬约束：`--block-size 2304`（kpool 64 对齐）、`--kv-cache-memory` 固定预算（GB10 统一内存 OOM，MTP 4445787956 / DFlash2 3221225472）、`--moe-backend marlin`、`--gpu-memory-utilization 0.85`、`--enforce-eager`；保留 `--safetensors-load-strategy lazy` + `--max-parallel-loading-workers 2`（128G 机型加载 195GB NVFP4 防宿主 RAM OOM，历史决策不变）。**参数按模型架构定制，严禁跨架构照抄**：B12x 定制（`--attention-backend B12X_MLA_SPARSE`、`--moe-backend b12x`、`--linear-backend b12x`、`VLLM_USE_B12X_FP8_GEMM`/`B12X_MOE`/`B12X_MLA_*` 等 env）只适用于 DeepSeek 系 MLA 模型；GLM-5.3 系（NoPE-MLA）专属参数仅在 tonyd2wild 补丁镜像成立（尤其 block-size 2304 / kv-cache-memory / dflash）；qwen3.5-moe / Qwen3-Next 系（对齐 fork 官方 qwen3.6-35b-a3b-fp8 配方）用 `--attention-backend flashinfer` + `--kv-cache-dtype fp8` + `--load-format fastsafetensors` + 标准 env（`VLLM_MARLIN_USE_ATOMIC_ADD=1`），且该系 FP8 是 dynamic per-token 激活缩放，**B12x FP8 GEMM 内核（要求 static per-tensor 激活缩放）会直接 ValueError 崩 worker**。
-- **双引擎（vLLM / SGLang，按模型清单选择）**：模型清单新增 `engine`（缺省/`"vllm"` = vLLM；`"sglang"` = SGLang）与 `engine_image`（引擎镜像；为空回退 `vllm_image`，旧配置零改动）。SGLang 单机启动 `start_sglang_docker`：容器名 `adm-sglang-<model>`、命令 `python3 -m sglang.launch_server --model-path /models/<id> --host 0.0.0.0 --port <port>`、就绪信号 `The server is fired up and ready to roll!`、镜像内预检 `python3 -c "importlib.util.find_spec('sglang')"`；设置页「模型启动参数」对 SGLang 仅映射安全子集（ctx_size→`--context-length`、tp→`--tp`、gpu-memory-utilization→`--mem-fraction-static`、trust-remote-code→`--trust-remote-code`），完整配方（`--json-model-override-args` / `ling3` parser 等）由模型清单 `vllm_flags` 承载（最后追加、优先级最高），`vllm_env` / `vllm_extra_mounts` 对两个引擎通用；**SGLang 多机已支持**（各节点跑 `python3 -m sglang.launch_server ... --nnodes N --node-rank R --tp N --dist-init-addr <head_ip>:<dist_init_port>`，容器名 `adm-sglang-<model>-rank-<R>`，worker 先起、rank0 后起，失败/退出回滚同 vLLM）；SGLang 参数权威以官方文档与镜像内 `python3 -m sglang.launch_server --help` 为准（不要查 vLLM 文档）。
-- **引擎就绪自动预热（boot warmup）**：vLLM / SGLang LLM 就绪信号首次命中后自动发一小组请求（`/v1/completions` prompt≈1/256/3584/7168/14336 token + `/v1/chat/completions` 单发 + 4 并发小批，单请求超时 240s），把首轮 JIT 编译（TileLang/Triton/采样器内核）前移到启动阶段，消除「启动后第一轮对话」卡顿；实现 `common/utils/warmup.rs`（触发点：单机 vLLM/SGLang 与多机 head stdout 就绪行，仅首次；`engine_command` 自定义入口跳过），日志 tag `WARMUP` 走 `logger::model_log`；尽力而为、请求失败不影响启动，模型停止/切换后预热任务自动退出。
-- **硬件优先级**：`hwinfo` 插件数据覆盖 `sysinfo`。
-- **Docker 权限（本机 + 远端统一）**：`common/utils/docker_perm.rs` 用同一份 `PROBE_SCRIPT`（本机 `sh -c` / 远端 SSH）采集「CLI / daemon / socket 路径与实际属组+GID / 账号视角组 vs 会话视角组 / `sudo -n` / `sg <属组>` 可否免密取得组身份」，分类为 Ready / SudoFallback / SessionStale / NotInGroup / SocketMismatch / CliMissing / DaemonDown。修复一律**按 socket 实际属组**（不再是写死的 `docker`）：`usermod -aG <socket 属组>` + socket 属组按数值 GID 对齐 + `chmod 660`（`setfacl` 可用时补用户 rw ACL），**不重启 docker**（会杀掉运行中容器）。**本机调用链**：`platform::docker_cmd()/docker_cmd_tokio()/docker_shell_prefix()` 解析一次并缓存——免密 sudo → `sudo -n docker`；会话已带组 → `docker`；账号在组但会话未带上且 `sg` 可用 → 自动生成的 shim `<data>/com.adm.be/bin/adm-docker`（`sg` 包装，**无需注销重登**）；权限修复后必须 `platform::invalidate_docker_mode()` 作废缓存。启动预检（`lib.rs` 延迟 3s → `platform::startup_ensure_docker_permission`，提前用 `platform::warm_docker_mode()` 在阻塞线程池预热调用方式缓存）只在真正需要（NotInGroup / SocketMismatch）时才 pkexec 修复，修完复探并 emit `sudo-permission-fixed`（payload 带 `group` / `verified` / `needLogout`，`verified` 取自 `can_apply_without_logout`）；**不再无条件要求注销**（历史实现把「本来就在组」与「刚加入组」当同一件事，权限已可用也反复提示注销；且只按写死组名加组，遇到 socket 属组/GID 不一致时注销也不生效）。设置页「一键修复」`fix_docker_permission` 同样不再自动注销会话。
-- **更新流程**：启动后延迟 3 秒 → 应用更新（不再有 llamacpp / VC++ 运行库流程）。
-- **窗口关闭**：`cleanup_processes`（托盘退出 / 窗口关闭 / `ExitRequested` 统一入口，幂等）停止推理引擎容器（`docker stop/rm`，单机容器名 `adm-vllm-<model>` / `adm-sglang-<model>`、多机容器名 `adm-vllm-<model>-rank-<R>` / `adm-sglang-<model>-rank-<R>`，多机远端清理按运行容器前缀同源推导）+ 杀 llama-server 进程残留兜底。
-- **Windows**：`main.rs` 中的 `#![windows_subsystem = "windows"]` + `build.rs` 中的 `/SUBSYSTEM:WINDOWS` 隐藏控制台。
-- **调试日志**：`dbg_log!` 宏（`src-tauri/src/common/utils/log.rs`）仅 debug 构建输出到 stderr，release 构建编译为空。
-- **模型/容器日志统一出口**：`logger::model_log(app, model_id, level, tag, line, source)` = 先按统一格式
-  `[时间] [级别] [标签] 内容` 落盘到 `<data>/logs/YYYY-MM-DD.log`，再发 `model-log` 事件——新增面向用户的
-  模型/容器输出必须走它（不要只 `emit`），ComfyUI 启动/停止/拉镜链路已全部改用它。
+## HTTP 契约（契约源：`doc/web-cli-implementation-spec.md`）
+
+- `POST /api/rpc/<cmd>`：38 个命令，参数 camelCase，返回 `{ok:true,data}` / `{ok:false,code,error}`（400/401/404/409/499/500）。
+- `GET /api/events?topics=a,b`：SSE；缺省不含 `model-log`（需显式订阅）；心跳 15s。
+- 鉴权：默认强制 token（`<data>/token`，首启生成）；浏览器登录换 HttpOnly cookie，CLI 用 `Authorization: Bearer`。
+- Host 白名单（防 DNS rebinding）、登录失败 5 次/IP 限速 10s。
+- 静态：未登录 `GET /` 返回服务端内嵌登录页；登录后才下发 SPA。
+- 内置测试页：`/test-ui/*` 与根路径 `/props`、`/v1/*` 同源挂载（`crates/adm-server/src/test_ui.rs`），代理到运行中模型端口。
+
+## 前端约定
+
+- **传输层只走 `web/api.js`**：`invoke(cmd,args)` → RPC；`listen(topic,cb)` → SSE，回调保留 Tauri 形状 `{payload}`。视图模块（`template / mount / unmount / handleTauriEvent`）与 `window.__adm_invoke` / `__adm_listen` / `__adm_state` / `openUrl` / `ADM` 名字不变。
+- 全局事件监听只在 `index.html` `init()` 注册一次、永不释放；视图只做 DOM 更新。
+- 远程访问：后端地址一律用 `location.hostname` 拼接（模型 WebUI、测试页），不要写 `127.0.0.1`。
+- 类型：全局声明在 `web/types.d.ts`，不得新增 `// @ts-nocheck`，用 JSDoc。
+
+## Rust 侧约定
+
+- 命令签名：`pub async fn xxx(ctx: Arc<Ctx>, args...) -> Result<T, AppError>`；CLI 与 HTTP 复用同一批函数。
+- 事件出口只有 `ctx.emit(topic, json!({...}))`；面向用户的模型/容器日志走 `logger::model_log(&ctx, ...)`（先落盘再 emit）。
+- 数据目录：Linux `~/.local/share/com.adm.be/`，Windows 可执行文件同目录，`ADM_DATA_DIR` 可覆盖；配置 `config.json`、模型 `models/`、日志 `logs/`。
+- 不要给事件改名或改字段：前端按名订阅（见下表）。
+
+### 事件（名字/字段不可改）
+
+| 事件 | 关键字段 |
+|---|---|
+| `download-progress` / `download-complete` / `download-cancelled` | `model_id`、`progress`、`speed`（可选） |
+| `model-pull-progress` | `model_id`、`image`、`progress` |
+| `model-started` / `model-stopped` | `model_id`、`port` |
+| `image-push-progress` / `model-sync-progress` | `ip`、`phase`、`percent`、`detail` |
+| `dgx-zero-deploy` | `step`、`phase`、`detail` |
+| `sudo-permission-fixed` | `group`、`verified`、`needLogout` |
+| `model-log` | `model_id`、`line`、`source` |
+
+## 关键业务约束（改代码前必读）
+
+- **引擎分发**：`start_model` 按清单 `engine` 走 vLLM（`start_vllm_docker`）/ SGLang（`start_sglang_docker`）/ ComfyUI（`start_comfyui_docker`）/ 多机（`start_multi_node`，双引擎）。容器名 `adm-<engine>-<model>[-rank-<R>]`。
+- **镜像**：由清单 `engine_image`（优先）/ `vllm_image` 唯一指定；拉取只在模型下载阶段（`finish_model_download`），启动只做预检。
+- **参数权威源**：spark-arena/eugr 定制镜像 → `github.com/eugr/spark-vllm-docker`；官方镜像 → `docs.vllm.ai` + 镜像内 `vllm serve --help`。SGLang → 官方文档 + `sglang.launch_server --help`。
+- **多机硬规则**：no-Ray（`--distributed-executor-backend mp`）；`--nnodes/--node-rank/--master-addr/--master-port/--headless/--tensor-parallel-size` 由后端统一追加，用户 `vllm_flags` 里不要写；worker 先起、head 后起。
+- **启动防重**：`AppState.start_in_progress` + `StartGuard`；镜像与权重下载互斥（`pulling_images`）。
+- **预热**：就绪信号命中后 `warmup::spawn` 跑一组请求，把首轮 JIT 前移；失败只记日志。
+- **测试页 timings**：代理注入 `stream_options.include_usage`，在 `[DONE]` 前合成 llama.cpp 格式 `timings`（有单测）。
+- **DGX 直连部署**：`dgx_deploy_run` 7 步幂等 + 回滚；**绝不 `netplan apply`**；提权走 stdin 送密码，密码不进 argv；事件 detail 统一 `redact()`。
+- **Docker 权限**：本机与远端统一 `docker_perm` 探测（按 socket 实际属组），pkexec 仅在存在图形会话时尝试，否则返回可复制的终端命令。
+
+## 模型清单
+
+远程 `https://adm.tuduoduo.top/b/model.json`（本地示例 `doc/model.json`）。关键字段：`model_download_files`（仓库条目 `org/name[/路径或通配]` 或完整 URL）、`engine`、`engine_image`、`vllm_image`、`vllm_flags`、`vllm_env`、`vllm_extra_mounts`、`engine_command`、`engine_ready_patterns`、`engine_ready_probe`、`engine_ready_path`、`support_video`、`hidden_in_list`。
 
 ## 构建与发布
-- CI：`.github/workflows/build.yml` — 标签触发（`v*`，也可手动 `workflow_dispatch`），同 ref 并发去重（新推送取消旧任务）。**只构建 Linux，矩阵 2 个架构，均产出 `.deb`**：
-  - Ubuntu x64（runner `ubuntu-24.04`，target `x86_64-unknown-linux-gnu`）
-  - Ubuntu arm64（runner `ubuntu-24.04-arm` 原生，target `aarch64-unknown-linux-gnu`）
-  - 任务步骤：checkout（`fetch-depth: 0`）→ rust stable + 矩阵 target → `swatinem/rust-cache`（`src-tauri -> target`）→ pnpm + Node 22 → `pnpm install` → apt 装 Tauri 2 系统依赖（webkit2gtk-4.1-dev、build-essential、curl/wget/file、libxdo-dev、libssl-dev、libayatana-appindicator3-dev、librsvg2-dev、patchelf、libfuse2）→ `tauri-apps/tauri-action@v0` 构建并发布。
-  - 发布走 tauri-action：tag 取 `v__VERSION__`（版本来自 `tauri.conf.json`，非 `package.json`）、release 名 `ADM-BE v__VERSION__`、非草稿非预发布，`--bundles deb` 产物自动挂到该 tag 的 Release。
-  - 无签名步骤。deb 打包必需 `bundle.category` / `shortDescription` 字段（已配于 `tauri.conf.json`）。
-  - **Windows / macOS 不进 CI**：Windows 包仅本地出（`pnpm tauri:build:windows` = NSIS，可选 `pnpm sign:windows`），macOS 无构建脚本。
-- 本地构建：`pnpm tauri:build`（当前平台）、`pnpm tauri:build:windows`、`pnpm tauri:build:linux`。
-- 发布版本号以 `src-tauri/tauri.conf.json` 的 `version` 为准（`package.json` 的 `version` 不参与）。
-- 图标：`python scripts/generate-icons.py` 从 `src-tauri/icons/source.png` 生成。
 
-## 注意事项
-- vLLM 部署流程完整文档：`doc/vllm-deployment.md`（架构 / 前置条件 / 镜像策略 / 模型清单格式 / 下载 / 启动命令 / 参数表 / 排查）。当新的功能发生变化时候即时更新文档
-- **单机部署 MiniMax-H3（ComfyUI，已实现）**：方案文档 `doc/minimax-h3-single-node-deploy-plan.md`。**主线 = Docker + ComfyUI**：入口是底部导航**「视频生成」页**（`#/video` → `src/views/video.js`，壳层 `#video-btn` + `routes`），页面内做状态卡/启动/停止/重启/打开 WebUI/复制产物路径/首次指引/互斥横幅（**页内日志栏已移除**：运行日志按统一格式落盘到 `<data>/logs/YYYY-MM-DD.log`，页内只留「日志」行提示 + 「打开日志目录」按钮，完整日志看「设置 → 运行日志」）；首页模型列表**不显示** ComfyUI 条目（`hidden_in_list: true` 由 `getFilteredModelList()` 过滤）。后端：`engine: "comfyui"` → `start_comfyui_docker`（容器名 `adm-comfyui-<model_id>`；挂载默认**读写**、`:ro` 条目保持只读；命令 = `engine_command`（缺省 `python3 main.py`）+ 自动补 `--listen 0.0.0.0 --port <params.port>`；跳过设置页 LLM 参数子集；镜像内 `/opt/ComfyUI/main.py` 预检；就绪探活 `engine_ready_probe` + `engine_ready_path`（缺省 `/system_stats`））；`engine: comfyui` 的分发在目录模型判断**之前**（无本地模型目录）。端口存前端 `localStorage["adm_comfyui_port"]`（默认 8188）→ `params.port`。权重 = NVFP4-AWQ 编码器（官方 15.69GB）+ int8 剪枝 DiT（官方 20.97GB，全模板集 ≈44GB），**首次打开模板由 ComfyUI 弹窗自动下载**（离线用 `scripts/docker/h3-comfyui/download-comfy-h3.sh` 预置）；NVFP4 **仅编码器有官方权重**，DiT 无官方 NVFP4（社区 w4a8 未验证）。镜像与权重均在页内准备（已实现）：`pages/comfyui.rs` 的 `comfyui_setup_status(model_files)`（镜像是否就绪 + **权重按下载清单逐文件校验**：仓库条目解密经 HF API 文件清单按 include 过滤、不可达退回 `.hfd/manifest`，已完成 = 文件达到预期大小（有 `.aria2` 控件时看已分配块数——陈旧控件不再误判），回 `weights_downloaded` / `weights_partial` / `weights_bytes` / `weights_total_bytes` / `weights_missing`+`weights_missing_count` → 页面显示「已下载（xx GB）」或「已中断（已下载 x / 共 y GB · 缺失 n 个文件，可继续断点续传）」（tooltip 列缺失文件名）+「继续下载」按钮，下载中显示速度 `speed`；清单不可解析时退回 `diffusion_models/`+`text_encoders/` 目录启发式）与 `pull_comfyui_image`（页面按钮固定为「下载镜像」：复用 `model_list::pull_docker_image` 拉取，进度走 `model-pull-progress`；拉镜进度 = 按层状态机折算（分母只算需下载/解压的层，`Already exists` 不计——修掉「一上来顶到 99% 卡死」；Linux 下用 `script` 给 docker 分配 PTY 才拿得到逐层字节进度，非 TTY 时 CLI 直接丢弃带字节数的进度消息，PTY 不可用则回退管道模式；日志按「层 + 状态」去重）；**镜像与权重不允许同时下载**：`AppState.pulling_images` + `ImagePullGuard` 强制互斥（拉镜期间同一 model_id 拒绝 `download_model`、反向亦然，仅权重下完后的内部交接 `<pull-image>` 阶段放行），前端两个按钮互相置灰并提示）；**应用内不再提供镜像构建流程**（`build_comfyui_image` 及其 Dockerfile/PyPI/源码探测逻辑已删除，也没有 registry/本机标签分流）——镜像由**手工脚本** `scripts/docker/h3-comfyui/` （`Dockerfile` 单一真源 + `build-image.sh`：基础镜像解析（daemon 视角，仅官方 ref、**不内置加速器**）、源码源回退 + commit 校验、代理注入（本机代理 `--network=host`）、跨架构 QEMU 提示、`--save` 导出 tar.gz、`--dry-run`、构建后自检）在离线或其它机器上构建后 push 到 registry（同目录另有 `docker-compose.yml` 手工/排障路径：数据目录默认 `${ADM_DATA_DIR:-$HOME/.local/share/com.adm.be}`、权重默认 `<data>/models/MiniMax-H3-ComfyUI`，可用 `ADM_DATA_DIR` / `ADM_COMFYUI_WEIGHTS` 覆盖，镜像默认取 registry 产物）；权重走既有 `download_model` 链路（`model_download_files` 里 `Comfy-Org/MiniMax-H3/<路径或通配>` 形式，≈67 GB，hf-mirror/代理/断点续传/.done），落盘 `<data>/models/MiniMax-H3-ComfyUI/{diffusion_models,text_encoders,vae,loras,embeddings}` 并整体挂载为 `/opt/ComfyUI/models`；`start_comfyui_docker` 与 `finish_model_download` 一律按 registry 拉取（缺镜像当场 `docker pull`；启动前的容器内 `/opt/ComfyUI/main.py` 预检保留）；`comfy-kitchen[cublas]` 必装；**镜像内必须保留 C 工具链（`gcc` + `libc6-dev` + `python3-dev`）**——torch 首次执行 `torch._native` 的 triton 内核（H3 文本编码器 `precompute_freqs_cis` 即命中）时，triton 会 JIT 编译自身 C 扩展（`triton/backends/nvidia/driver.c`，含 `cuda.h` / `Python.h`），缺编译器直接报 `RuntimeError: Failed to find C compiler. Please specify via CC environment variable or set triton.knobs.build.impl.`（2026-09-16 修复；镜像 tag 升至 `nvfp4-20260916` / registry `comfyui-h3:20260916`）。镜像由 `scripts/docker/h3-comfyui/build-image.sh` 构建：**基础镜像源判定走 daemon 视角**（本地已有 → `hello-world` 小镜像试拉官方 ref；**不内置任何加速器、不改动用户 Docker 配置**，只走 daemon 自身网络/全局代理；确需加速器时显式 `--base` / `ADM_BASE_MIRRORS`），选定后先 `docker pull --platform <目标平台>` 落到本地再 `docker build`（BuildKit 解析 `FROM` 不再回源），构建中遇 registry 不可达会按显式候选顺序重试——注意不要让 CLI 侧 `docker manifest inspect`（会吃客户端代理）参与判定，那正是「探测说官方可达、构建卡在 `registry-1.docker.io i/o timeout`」的成因。另外脚本面向 macOS 自带 bash 3.2 运行，空数组必须写 `${arr[@]+"${arr[@]}"}`（`set -u` 下裸 `"${arr[@]}"` 会 unbound variable 直接中断，2026-09-16 修复）；开建前会清理 `~/.docker/buildx/activity/*` 中历史 `sudo docker build` 留下的 root 属主文件——它们让 buildx 立刻报 `open .../buildx/activity/desktop-linux: permission denied`（与 Dockerfile/网络无关；仅当父目录也不可写时才提示 `sudo chown -R $(id -un) ~/.docker/buildx`）。PyPI 源择优也改过：**并发**实测各源上一份真实大 wheel 的**持续吞吐**（跳过前 2 MB 突发、量随后 16 MB，默认探 `scipy`）——阿里云这类「前几 MB 飞快、之后掉速」的源不会再被误判为最快（同一台机实测 5173 → 1229 KB/s，华为云 4651 KB/s 胜出）；候选含官方 / 清华 / 华为云 / 阿里 / 腾讯 / 中科大 / 南大 / 北外 / 南科大 / 网易，可用 `ADM_PYPI_EXCLUDE="aliyun tencent"` 剔除个别源、`ADM_PYPI_MIRRORS="url1 url2"` 整表覆盖，`--pip-index <url>` 直接指定（不探测）。样例条目见 `doc/model.json` 的 `MiniMax-H3-ComfyUI`（**需自行发布到远程 model.json** 才会出现）。
+- CI：`.github/workflows/build.yml`，`v*` 标签触发；Ubuntu x64 / arm64 各出 `adm-<ver>-<target>.tar.gz`（仅二进制，不打 deb）。
+- 版本号唯一真源：根 `Cargo.toml` 的 `[workspace.package] version`（用于 `adm version` 与更新检查）。
+- 前端修改必须同步 `pnpm typecheck`；Rust 改动跑 `cargo test --workspace`。
 
-- 多机互联（2+ 台 DGX Spark 集群）：v1 已实现（设置页「多机互联」Tab）。**严格对齐 fork `launch-cluster.sh` 的 no-Ray 模式**：关键注意：总开关 + 节点清单（首条必须本机）；多机容器必须 `--network host`（无 `-p`）；容器名 `adm-vllm-<model>-rank-<R>`（据此识别多机停止）；head + worker 容器均跑 `sleep infinity`（fork 的 keepalive），**启动顺序对齐 fork `exec_no_ray_cluster`**——容器全部就绪后，先向每个 worker 派发 `docker exec -d <container> bash -c "vllm serve ... --distributed-executor-backend mp --nnodes N --node-rank R --tensor-parallel-size N --master-addr <head_ip> --master-port <port> --headless"`（后台，日志落盘 `/tmp/adm_vllm_<model>_rank_<R>.log`），最后 head 起完整 `vllm serve ...`（同参数，node-rank 0、无 `--headless`）并等待所有 rank join；**绝对不能用 `--distributed-executor-backend ray`**（fork 镜像 pydantic 校验 `nnodes > 1` 只允许 mp/uni/external_launcher，ray 直接 ValidationError 崩掉）。master 端口（dist_init_port）默认 9090，不得与模型服务端口冲突。**SGLang 多机走同一套 head/worker 保活容器与「worker 先起、rank0 后起」流程**：worker / head 各跑 `python3 -m sglang.launch_server --model-path /models/<id> --host 0.0.0.0 --port <port> [安全子集参数] [vllm_flags] --nnodes N --node-rank <R> --tp N --dist-init-addr <head_ip>:<dist_init_port>`（无 `--headless` 等价物；TP 固定等于节点数，同 vLLM 语义），就绪信号为 head stdout `The server is fired up and ready to roll!`，容器名 `adm-sglang-<model>-rank-<R>`，日志落盘 `/tmp/adm_sglang_<model>_rank_<R>.log`。细节见 `doc/vllm-deployment.md` 与 `doc/dgx-spark-multinode-plan.md`
-- **DGX 双机直连一键部署**（设置页「DGX直连配置」Tab 顶部）：`pages/dgx_deploy.rs` 的 `dgx_deploy_run` 命令，7 步（免密 SSH → ibdev2netdev 光口探测 → netplan 固定 IP → 连通检测 → Docker → 组权限 → 写回多机节点表），每步幂等 + 失败自动回滚，事件 `dgx-zero-deploy`（step/phase/detail，前端 `handleTauriEvent` 分支处理）。Step6 走 `docker_perm` 探测（本机 A + 远端 B 同一脚本，按 socket 实际属组对齐，修完用 `sg <属组> -c docker info` 复验），**免注销一律以复验结果（`VERIFY_OK` / `docker_perm::can_apply_without_logout()`，即 `Ready` 或 `sg_ok || sudo_nopass`）为准，仅凭「账号已在组」不算数**：复验通过即提示「当前会话无需注销」，只有复验未通过才置 `LOGOUT_HINT` 并弹注销窗——`dgx_deploy_run` 返回 `DEPLOY_DONE|LOGOUT_HINT` / `DEPLOY_DONE|READY`，step0 done 事件 detail 同源，前端仅见 `LOGOUT_HINT` 才弹窗；Step6 的 root 提权走 **stdin 送密码**（`sudo -S -p '' sh -c <脚本>`，A 经 `local_run_stdin`、B 经 `ssh_pw_run_stdin`），密码不进命令行/进程 argv。**密码 SSH 基建 = `common/ssh_pw.rs`（russh，ring 后端）**：`ssh_pw_run` 密码认证、首连信任 host key（accept-new 语义）、Need `tauri::Emitter`；`common/ssh.rs` 的系统 ssh（密钥认证）保持不动。russh 用 ring 而非默认 aws-lc-rs（后者 Windows 构建需 NASM，CI/本地不可用）。netplan 写文件走 base64→/tmp→`sudo cp`（避开管道与 sudo -S stdin 冲突），写入后 `sudo chmod 600`（netplan/NVIDIA DGX Spark 要求 0600；cp 覆盖已存在文件会保留旧权限，须显式固化）；所有 sudo 走 `echo '<pass>' | sudo -S -p ''` 无反馈（Step1/3/4/5；Step5 依赖调用方代理环境不能整段提权）；**绝不 netplan apply**（DGX-Spark 坑），写入后必须先 `netplan generate` 再重启 systemd-networkd 才生效（回滚同样）。事件外发统一 `redact()` 打码。A=本机（ADM-BE 运行处），B=远端（表单填管理网地址）；部署成功自动写回 `multi_node_args`（rank0=192.168.177.11 / rank1=192.168.177.12）。文档：`doc/dgx-direct-zero-deploy-plan.md`
-- **内置模型测试页（「测试」Tab）**：`src-tauri/ui/` 内嵌 llama-ui（llama.cpp 仓库 `tools/ui` 的静态构建，版本见 `ui/build.json`）产物；Rust `pages/test_ui.rs` 起 127.0.0.1 本地服务（端口 17890 起顺延，固定端口避免 origin 变化导致 iframe 内会话历史“丢失”）：静态资源 `include_dir!` 内嵌直出、`/props` 按 llama.cpp 格式合成（vLLM / SGLang 无此接口——缺失时 llama-ui 发送按钮永久置灰并显示 Server unavailable；`n_ctx` 取 `/v1/models` 的 `max_model_len`、`modalities.vision` 由前端按 `support_images` 传入）、其余 `/v1/*` 流式透传到运行中模型端口（SSE 不缓冲）、`/tools` `/slots` 等 llama.cpp 专有接口显式 404。**timings 合成**：llama-ui 的 prefill / decode 速度依赖 llama.cpp 的 SSE `timings` 字段（vLLM / SGLang 不返回），代理对 `/v1/chat/completions` 流式请求注入 OpenAI 标准 `stream_options.include_usage`（上游已带则不覆盖），解析响应流：内容块内联实时 `timings`（当前累计 token / 耗时，等价 llama.cpp `timings_per_token`，生成中即可见 t/s），结束时按 usage（`prompt_tokens` / `completion_tokens` / `prompt_tokens_details.cached_tokens`）与实测首 token 时延生成最终 `timings`（prompt_n/prompt_ms ≈ prefill、predicted_n/predicted_ms ≈ decode），并在 `[DONE]` **之前**下发（放其后会被 UI 忽略）；上游不支持 usage 时回退为按内容块计数、prompt_n=0。前端 `src/views/test.js`（路由 `#/test`，底部导航「测试」）iframe 指向本机服务（原容器内 `vllm bench serve` 性能压测已随本次调整整体移除：前端压测面板与 `pages/benchmark.rs` 均删除），`model-started` / `model-stopped` 事件自动重载；llama-ui 请求体里的 `return_progress` / `reasoning_control` 等 llama.cpp 专有字段 vLLM 侧 `extra="allow"` 直接忽略，不影响 OpenAI 接口兼容。升级 llama-ui：用新版静态构建覆盖 `src-tauri/ui/` 即可（无需改代码）。
-- 模型列表远端配置 `https://adm.tuduoduo.top/b/model.json`（本地示例 `doc/model.json`）：新格式 `model_download_files`（**统一下载清单，两种条目不可混用**：① 仓库条目 `org/name` 整仓 或 `org/name/<仓库内路径或通配>` 带 include 过滤，如 `MiniMaxAI/MiniMax-H3/FL2VA/*` 把 H3 整仓 498GB 降到 288GB，同仓库多条合并去重、第 3 段起即 hfd `--include`；② 完整文件 URL 逐文件 `.part` 续传；原 `model_download_includes` 字段已废弃并合并进本字段）+ `model_support_devices` + `engine`（可选，`vllm`（缺省）/`sglang`）+ `engine_image`（可选，优先于 `vllm_image`）+ `vllm_image` + `vllm_flags` + `vllm_env` + `vllm_extra_mounts`（可选，附加挂载清单：model_id 列表，或显式 `host:container` 映射——容器路径须以 `/` 开头，宿主相对路径落在数据目录、目录自动创建，如 `media:/data/minimax-h3`）+ `engine_command`（可选，容器内启动命令覆盖，逐段参数，如 `["sglang","serve"]`；缺省 SGLang = `python3 -m sglang.launch_server`、vLLM = `vllm serve`）+ `engine_ready_patterns`（可选，追加就绪关键字）+ `engine_ready_probe`（可选，`GET /health` 返回 200 = 就绪，5s 轮询最长 90min，无固定就绪 banner 的扩散服务用）+ `support_video`（可选，标记音视频生成模型 → 列表页「音视频生成」标签 + 测试页引导到 `/v1/videos`）。
+## 文档
+
+| 文档 | 内容 |
+|---|---|
+| `doc/web-cli-implementation-spec.md` | 实施规格与进度（HTTP/SSE/CLI 契约、任务分解、偏差记录） |
+| `doc/web-cli.md` | 部署与运维（systemd / 反代 / token / 排障） |
+| `doc/vllm-deployment.md` | vLLM 部署细节 |
+| `doc/dgx-direct-zero-deploy-plan.md` | DGX 双机直连部署方案 |
+| `doc/minimax-h3-single-node-deploy-plan.md` | MiniMax-H3（ComfyUI）方案 |
+| `doc/model.json` | 模型清单示例 |

@@ -1,0 +1,16 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/adm-core",
+    "crates/adm-server",
+    "crates/adm-cli",
+]
+
+[workspace.package]
+version = "1.0.7"
+edition = "2021"
+license = "MIT"
+
+[profile.release]
+lto = true
+strip = true
