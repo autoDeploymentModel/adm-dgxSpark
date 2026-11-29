@@ -14,7 +14,7 @@
 
 📬 项目地址 <https://github.com/autoDeploymentModel/adm-dgxSpark> ｜ 问题反馈 [GitHub Issues](https://github.com/autoDeploymentModel/adm-dgxSpark/issues) ｜ 欢迎扫码交流
 
-<img src="https://raw.githubusercontent.com/autoDeploymentModel/.github/main/profile/wx.png" alt="微信" width="180" />
+<img src="https://raw.githubusercontent.com/autoDeploymentModel/.github/main/wx.png" alt="微信" width="180" />
 
 </div>
 
