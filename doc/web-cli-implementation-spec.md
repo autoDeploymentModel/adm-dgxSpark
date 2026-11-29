@@ -184,7 +184,7 @@ data: {"modelId":"m","percent":42,"speed":1048576}
 - 登录：`POST /api/auth/login {"token":"..."}`，常量时间比较；成功 → `Set-Cookie: adm_session=<sid>; HttpOnly; SameSite=Strict; Path=/; Max-Age=604800`；会话 sid 存 `<data>/sessions.json`（数组，含 `expiresAt`），重启后仍有效。
 - 登录页：内嵌在 `web/index.html` 的一个遮罩层（不新增 HTML 文件）。`api.js` 启动时：URL 带 `?token=` 则自动登录并 `history.replaceState` 清掉参数；否则 `GET /api/session`，401 显示遮罩。
 - 限速：同 IP 连续 5 次失败 → 该 IP 10s 内一律 429。
-- Host 白名单（防 DNS rebinding）：请求 `Host` 的 host 部分必须属于 {`127.0.0.1`,`localhost`,`::1`} ∪ 本机网卡地址 ∪ `--allow-host` 列表；否则 421。
+- Host 白名单（防 DNS rebinding）：请求 `Host` 的 host 部分为 IP 字面量（含公网 IP，任意端口）时一律放行；否则必须属于 {`127.0.0.1`,`localhost`,`::1`} ∪ 本机网卡地址 ∪ `--allow-host` 列表，不匹配返回 421（`code=bad_host`）。域名访问（反代）需 `--allow-host <域名>`。
 - Origin 校验：`POST` 请求若带 `Origin`，其 host 必须命中同一白名单。
 - `--no-auth`：跳过以上全部校验（仅跳过鉴权，Host/Origin 校验同样跳过），启动横幅打印警告。
 

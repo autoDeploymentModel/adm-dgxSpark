@@ -82,6 +82,8 @@ impl Auth {
     }
 
     /// Host 头白名单（防 DNS rebinding）。host 形如 `host:port` 或 `[::1]:port`。
+    ///
+    /// IP 字面量一律放行：公网/直连 IP 不经域名解析就到本机，rebinding 攻击必须借助域名才会被浏览器送往回环地址。
     pub fn host_allowed(&self, host: Option<&str>) -> bool {
         let Some(raw) = host else { return true };
         let h = raw.trim();
@@ -90,6 +92,9 @@ impl Auth {
         } else {
             h.rsplit_once(':').map(|(a, _)| a).unwrap_or(h)
         };
+        if host_only.parse::<std::net::IpAddr>().is_ok() {
+            return true;
+        }
         self.allow.iter().any(|a| a.eq_ignore_ascii_case(host_only))
     }
 
@@ -315,5 +320,47 @@ fn load_sessions(path: &Path) -> HashMap<String, u64> {
 fn persist_sessions(path: &Path, sessions: &HashMap<String, u64>) {
     if let Ok(text) = serde_json::to_string(sessions) {
         let _ = write_secret(path, &text);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn auth_with(allow: &[&str]) -> Auth {
+        Auth {
+            no_auth: false,
+            token: "t".into(),
+            token_path: PathBuf::new(),
+            sessions_path: PathBuf::new(),
+            sessions: Mutex::new(HashMap::new()),
+            fails: Mutex::new(HashMap::new()),
+            allow: allow.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn host_allowed_accepts_ip_literals_any_port() {
+        let a = auth_with(&["127.0.0.1", "localhost"]);
+        assert!(a.host_allowed(Some("8.8.8.8:7788")));
+        assert!(a.host_allowed(Some("8.8.8.8")));
+        assert!(a.host_allowed(Some("[2001:db8::1]:7788")));
+        assert!(a.host_allowed(Some("127.0.0.1:7788")));
+    }
+
+    #[test]
+    fn host_allowed_rejects_unknown_domains() {
+        let a = auth_with(&["127.0.0.1", "localhost"]);
+        assert!(a.host_allowed(Some("localhost:7788")));
+        assert!(!a.host_allowed(Some("evil.example.com")));
+        assert!(!a.host_allowed(Some("evil.example.com:7788")));
+        assert!(a.host_allowed(None));
+    }
+
+    #[test]
+    fn host_allowed_honors_allow_list_domains() {
+        let a = auth_with(&["adm.example.com"]);
+        assert!(a.host_allowed(Some("adm.example.com:443")));
+        assert!(a.host_allowed(Some("ADM.example.com")));
     }
 }

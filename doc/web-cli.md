@@ -42,7 +42,7 @@ token:  /home/user/.local/share/com.adm.be/token
 | `--host 127.0.0.1` | 只允许本机访问（配合 SSH 隧道更安全） |
 | `--port 7788` | 监听端口 |
 | `--no-auth` | 关闭鉴权（仅限隔离内网） |
-| `--allow-host <h>` | 追加 Host 白名单（反代/自定义域名） |
+| `--allow-host <h>` | 追加 Host 白名单（反代/自定义域名；用公网 IP 直接访问无需配置） |
 | `--web-dir <dir>` | 从磁盘读前端（开发用，改完刷新即生效） |
 | `--open` | 启动后尝试拉起浏览器 |
 
