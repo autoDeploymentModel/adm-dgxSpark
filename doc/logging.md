@@ -29,7 +29,7 @@ ADM-BE 的 **web / cli / docker / core** 日志统一写入同一份按日 JSONL
 | `level` | string | ✓ | `DEBUG` / `INFO` / `WARN` / `ERROR`（大写） |
 | `source` | string | ✓ | 来源：`core` / `web` / `cli` / `docker` |
 | `category` | string | ✓ | 业务分类（见 §3），稳定字符串，适合聚合 |
-| `tag` | string | ✓ | 组件标签：`vLLM` / `SGLang` / `ComfyUI` / `DOCKER` / `MODEL` / `DOWNLOAD` / `SYNC` / `DGX` / `PROXY` / `PERMISSION` / `WARMUP` / `APP` / `SERVER` / `RPC` / `AUTH` / `WEB` / `CLI` |
+| `tag` | string | ✓ | 组件标签：`vLLM` / `SGLang` / `ComfyUI` / `DOCKER` / `MODEL` / `DOWNLOAD` / `SYNC` / `DGX` / `PROXY` / `PERMISSION` / `APP` / `SERVER` / `RPC` / `AUTH` / `WEB` / `CLI` |
 | `message` | string | ✓ | 人类可读内容；可含换行（JSON 已转义，仍是一行一条） |
 | `schema` | number | ✓ | 当前为 `1` |
 | `app` | string | ✓ | ADM 版本 |
@@ -69,7 +69,6 @@ ADM-BE 的 **web / cli / docker / core** 日志统一写入同一份按日 JSONL
 | `dgx` | DGX 双机直连部署 |
 | `network` | 代理等网络配置 |
 | `permission` | docker 权限修复 |
-| `warmup` | 就绪后预热 |
 | `settings` | 配置读写（预留） |
 | `app` | 应用级调试 |
 | `legacy` | 旧版文本日志转换（仅 raw/导出路径） |
@@ -87,7 +86,6 @@ ADM-BE 的 **web / cli / docker / core** 日志统一写入同一份按日 JSONL
 | `DGX` | `core` | `dgx` |
 | `PROXY` | `core` | `network` |
 | `PERMISSION` | `core` | `permission` |
-| `WARMUP` | `core` | `warmup` |
 | `SERVER` / `RPC` / `AUTH` / `WEB` | `web` | 同名分类 |
 | `CLI` | `cli` | `cli` |
 | `APP` | `core` | `app` |

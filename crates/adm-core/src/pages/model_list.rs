@@ -3724,7 +3724,6 @@ async fn start_multi_node(
             let app_c = app_clone.clone();
             let mid = model_id_clone.clone();
             Some(std::thread::spawn(move || {
-                let mut warmup_started = false;
                 for line in LossyLines::from_read(stdout) {
                     crate::common::utils::logger::model_log(&app_c, &mid, "INFO", engine_tag, &line, "stdout");
                     let ready = if is_sglang {
@@ -3738,16 +3737,6 @@ async fn start_multi_node(
                         app_c.emit("model-started", serde_json::json!({
                             "model_id": &mid, "port": port,
                         })).ok();
-                        // 就绪后自动预热（仅首次命中就绪信号）：首轮 JIT 编译前移，失败不影响启动
-                        if !warmup_started {
-                            warmup_started = true;
-                            crate::common::utils::warmup::spawn(
-                                app_c.clone(),
-                                mid.clone(),
-                                port,
-                                if is_sglang { "SGLang" } else { "vLLM" },
-                            );
-                        }
                     }
                 }
             }))
@@ -4680,9 +4669,7 @@ async fn start_vllm_docker(
         let stdout_handle = if let Some(stdout) = child.stdout.take() {
             let app_c = app_clone.clone();
             let mid = model_id_clone.clone();
-            let warmup_enabled = engine_command.is_empty();
             Some(std::thread::spawn(move || {
-                let mut warmup_started = false;
                 for line in LossyLines::from_read(stdout) {
                     crate::common::utils::logger::model_log(&app_c, &mid, "INFO", "vLLM", &line, "stdout");
                     // 推理引擎就绪信号（vLLM 内置标志 + 模型清单 engine_ready_patterns）
@@ -4692,12 +4679,6 @@ async fn start_vllm_docker(
                                 "model_id": &mid, "port": port,
                             }))
                             .ok();
-                        // 就绪后自动预热（仅首次命中）：首轮 JIT 编译前移，失败不影响启动；
-                        // engine_command 自定义入口（非标准 vLLM 服务）跳过
-                        if warmup_enabled && !warmup_started {
-                            warmup_started = true;
-                            crate::common::utils::warmup::spawn(app_c.clone(), mid.clone(), port, "vLLM");
-                        }
                     }
                 }
             }))
@@ -5059,9 +5040,7 @@ async fn start_sglang_docker(
         let stdout_handle = if let Some(stdout) = child.stdout.take() {
             let app_c = app_clone.clone();
             let mid = model_id_clone.clone();
-            let warmup_enabled = engine_command.is_empty();
             Some(std::thread::spawn(move || {
-                let mut warmup_started = false;
                 for line in LossyLines::from_read(stdout) {
                     crate::common::utils::logger::model_log(&app_c, &mid, "INFO", "SGLang", &line, "stdout");
                     // 就绪信号：SGLang LLM 官方标志（uvicorn 启动行早于完全就绪，不作为就绪条件），
@@ -5072,12 +5051,6 @@ async fn start_sglang_docker(
                                 "model_id": &mid, "port": port,
                             }))
                             .ok();
-                        // 就绪后自动预热（仅首次命中）：首轮 JIT 编译前移，失败不影响启动；
-                        // engine_command 自定义入口（如扩散服务）跳过
-                        if warmup_enabled && !warmup_started {
-                            warmup_started = true;
-                            crate::common::utils::warmup::spawn(app_c.clone(), mid.clone(), port, "SGLang");
-                        }
                     }
                 }
             }))

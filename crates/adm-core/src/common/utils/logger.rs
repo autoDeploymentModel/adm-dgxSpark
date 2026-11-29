@@ -47,7 +47,6 @@ pub mod category {
     pub const DGX: &str = "dgx";
     pub const NETWORK: &str = "network";
     pub const PERMISSION: &str = "permission";
-    pub const WARMUP: &str = "warmup";
     pub const APP: &str = "app";
     pub const GENERAL: &str = "general";
 }
@@ -261,7 +260,7 @@ pub fn model_log(
 ) {
     log_event(LogEvent {
         level,
-        source: if tag.eq_ignore_ascii_case("WARMUP") { source::CORE } else { source::DOCKER },
+        source: source::DOCKER,
         category: classify_tag(tag).1,
         tag,
         message: line,
@@ -285,7 +284,6 @@ pub fn classify_tag(tag: &str) -> (&'static str, &'static str) {
         "DGX" => (source::CORE, category::DGX),
         "PROXY" => (source::CORE, category::NETWORK),
         "PERMISSION" => (source::CORE, category::PERMISSION),
-        "WARMUP" => (source::CORE, category::WARMUP),
         "SERVER" => (source::WEB, category::SERVER),
         "RPC" => (source::WEB, category::RPC),
         "AUTH" => (source::WEB, category::AUTH),
@@ -640,7 +638,6 @@ mod tests {
             let date = today_str();
             let ctx = crate::ctx::Ctx::new(crate::ctx::Paths::resolve().unwrap());
             model_log(&ctx, "minimax-h3", "INFO", "vLLM", "Uvicorn running", "stdout");
-            model_log(&ctx, "minimax-h3", "WARN", "WARMUP", "warmup skip", "stdout");
 
             let raw = read_log_raw(&date).unwrap();
             let lines: Vec<Value> = raw.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
@@ -648,9 +645,6 @@ mod tests {
             assert_eq!(lines[0]["category"], "model.runtime");
             assert_eq!(lines[0]["model_id"], "minimax-h3");
             assert_eq!(lines[0]["stream"], "stdout");
-            // 预热不是容器输出：source=core / category=warmup
-            assert_eq!(lines[1]["source"], "core");
-            assert_eq!(lines[1]["category"], "warmup");
         });
     }
 

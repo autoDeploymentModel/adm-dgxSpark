@@ -52,7 +52,6 @@ ADM-BE 是面向 **DGX Spark（GB10 / sm_121）** 的本地大模型部署工具
 - **双机 / 多机集群** — DGX 双机光口直连一键部署（免密 SSH → 光口探测 → 固定 IP → 连通性 → Docker → 写回节点表）；多机 vLLM 严格走 no-Ray，`--nnodes` / `--node-rank` / `--master-addr` / `--tensor-parallel-size` 由后端统一追加。
 - **视频生成** — MiniMax-H3（ComfyUI）单机部署：镜像与权重分开准备、互斥下载、状态可视，直出 768p/24fps 立体声视频，独立「视频生成」页管理。
 - **内置测试台** — 内嵌 llama-ui 静态页面，经同源代理到运行中的模型，直接测对话并查看 prefill / decode 速度（代理合成 llama.cpp 风格 `timings`）。
-- **启动即预热** — 就绪信号命中后自动跑一组长短请求，把首轮 JIT 前移，消除「启动后第一轮卡顿」。
 - **统一日志** — web / CLI / docker / core 全部写入按日 JSONL（`logs/YYYY-MM-DD.jsonl`），字段含 `source` / `category` / `tag` / `model_id` / `stream`，便于 AI 与 jq 分析；设置页按日查看、导出 `.jsonl`、清除。详见 [`doc/logging.md`](doc/logging.md)。
 - **安全默认** — 首启生成访问 token，浏览器登录换 HttpOnly cookie，CLI 走 `Authorization: Bearer`；登录失败按 IP 限速。
 - **健壮退出** — SIGINT / SIGTERM 时停止容器并清理进程树，不留残留。

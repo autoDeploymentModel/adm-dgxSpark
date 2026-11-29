@@ -126,7 +126,7 @@ RPC 成功：`{"ok":true,"data":...}`；失败：`{"ok":false,"code":"...","erro
 | Docker 权限不足 | `adm-dgxSpark doctor` 看提示；设置页「一键修复」或按页面给出的 `usermod/chgrp/chmod` 命令执行后复检 |
 | 测试页 503 | 模型未运行或已停止；启动模型后重新打开测试页。直接打开 `/test-ui/` 时服务端会按真实运行态转发（无需先打开控制台测试页）；仍 503 说明后端确实没有运行中的模型 |
 | 测试页一直停在加载中 | 现在分别在 `start_test_ui`（10s）、`/test-ui/props`（8s）、iframe 导航（25s）设了超时并显示原因；按提示确认模型已完全启动后点「刷新」，或用「在浏览器中打开」 |
-| 多机模型提示「引擎进程正常退出（exit=0）」/「被信号终止」 | 根因是引擎日志转发 `std::thread` 在就绪时调用 `warmup::spawn`，旧实现直接 `tokio::spawn`；该线程没有 Tokio runtime context，必然 panic 并关闭 stdout 管道。之后第一条引擎日志（如测试页 `/v1/models` 的 access log）会让 `docker exec` 收到 SIGPIPE 被杀，连带引擎退出。现已改为：有 runtime 用 `Handle`，无 runtime 自建 current-thread runtime，并加「普通线程调用不 panic」回归测试。前台退出后探测 `/v1/models`、运行中容器不误报正常退出等保护仍保留 |
+| 多机模型提示「引擎进程正常退出（exit=0）」/「被信号终止」 | 多机前台 `docker exec` 退出不代表引擎退出；程序会探测 `/v1/models`，API 仍可用时保留容器与运行状态，不误报正常退出。若 API 也不可用，再按容器退出与日志尾部排查 |
 | 下载/启动请求超时 | 进度以 SSE 为准；反代需 `proxy_read_timeout 3600s` |
 | 数据目录属主错乱 | 不要用 root 跑服务；`sudo chown -R $USER <data>` |
 

@@ -4,6 +4,5 @@ pub mod log;
 pub mod download;
 pub mod logger;
 pub mod proxy;
-pub mod warmup;
 pub mod container_exit;
 pub mod lossy_lines;

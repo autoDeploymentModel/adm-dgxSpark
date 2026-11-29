@@ -581,14 +581,39 @@ where
 
 // ===== 静态资源 =====
 
+/// 内嵌测试页不需要 PWA/离线缓存：旧 Service Worker 会缓存 /props、/v1/* 甚至损坏的
+/// CSS 响应，导致「模型已换但测试页仍用旧数据」或「stylesheet 一直加载失败」。
+/// 用同 URL 的无缓存空 SW 替换旧版：激活时清空全部 Cache Storage 并接管页面。
+const NOOP_SW: &str = r#"
+self.addEventListener("install", () => self.skipWaiting());
+self.addEventListener("activate", (event) => {
+  event.waitUntil((async () => {
+    const keys = await caches.keys();
+    await Promise.all(keys.map((key) => caches.delete(key)));
+    await self.clients.claim();
+  })());
+});
+"#;
+
 fn static_file(path: &str) -> Response<Body> {
     let rel = path.trim_start_matches('/');
     let rel = if rel.is_empty() { "index.html" } else { rel };
+
+    if rel == "sw.js" {
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/javascript; charset=utf-8")
+            .header(header::CACHE_CONTROL, "no-cache")
+            .header("Service-Worker-Allowed", "/test-ui/")
+            .body(Body::from(NOOP_SW))
+            .unwrap();
+    }
 
     if let Some(file) = UI_DIR.get_file(rel) {
         return Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, mime_for(rel))
+            .header(header::CACHE_CONTROL, "no-cache")
             .body(Body::from(file.contents()))
             .unwrap();
     }
@@ -604,6 +629,7 @@ fn static_file(path: &str) -> Response<Body> {
             return Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+                .header(header::CACHE_CONTROL, "no-cache")
                 .body(Body::from(file.contents()))
                 .unwrap();
         }
@@ -775,6 +801,30 @@ mod tests {
             .to_str()
             .unwrap()
             .contains("application/json"));
+
+        // 3c) 内嵌 CSS 必须可访问且 MIME 正确（否则浏览器报 Verify stylesheet URLs）
+        let resp = client
+            .get(format!("{}/_app/immutable/assets/bundle.opWWFVFD.css", base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert!(resp.headers()[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .starts_with("text/css"));
+        assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-cache");
+
+        // 3d) Service Worker 替换为无缓存空实现：激活时清掉旧 Cache Storage
+        let resp = client.get(format!("{}/sw.js", base)).send().await.unwrap();
+        assert_eq!(resp.status(), 200);
+        assert!(resp.headers()[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .starts_with("text/javascript"));
+        let sw = resp.text().await.unwrap();
+        assert!(sw.contains("caches.keys()"), "SW 应清理旧缓存");
+        assert!(!sw.contains("precacheAndRoute"), "SW 不应再缓存静态资源/API");
 
         // 4) /props 兼容层：n_ctx 来自 max_model_len，modalities.vision 来自入参
         let resp = client

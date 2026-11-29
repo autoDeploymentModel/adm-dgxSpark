@@ -160,6 +160,19 @@ async function proxyReady(els, seq) {
   }
 }
 
+/** 清除旧 llama-ui Service Worker / Cache Storage，避免缓存损坏的 CSS 或旧 /props、/v1 响应 */
+async function clearLegacyTestUiCache() {
+  if (!("serviceWorker" in navigator)) return;
+  try {
+    var regs = await navigator.serviceWorker.getRegistrations();
+    await Promise.all(regs.map(function(r) { return r.unregister(); }));
+    if (typeof caches !== "undefined") {
+      var keys = await caches.keys();
+      await Promise.all(keys.map(function(k) { return caches.delete(k); }));
+    }
+  } catch (_) {}
+}
+
 /** 直接打开 #/test（未经过首页）时，从服务端补齐运行态 */
 async function syncRunningState() {
   var st = S();
@@ -237,6 +250,8 @@ async function loadChatFrame() {
       10000,
       _t("start_test_ui 10 秒未返回（服务端未响应）")
     );
+    if (seq !== loadSeq) return;
+    await clearLegacyTestUiCache();
     if (seq !== loadSeq) return;
     if (!(await proxyReady(els, seq))) return;
     // 同源挂载（spec D4）：端口来自服务端，主机名取当前页面

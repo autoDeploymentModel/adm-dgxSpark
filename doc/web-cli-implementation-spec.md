@@ -48,7 +48,7 @@ crates/adm-core/
   src/app_state.rs              # 原样（AppState 内部结构不改）
   src/lifecycle.rs              # cleanup_processes()（从 src-tauri/src/lib.rs 迁入）
   src/common/{config,error,ssh,ssh_pw,types}.rs
-  src/common/utils/{docker_perm,download,log,logger,platform,proxy,warmup}.rs
+  src/common/utils/{docker_perm,download,log,logger,platform,proxy}.rs
   src/pages/{index,model_list,settings,dgx_deploy,comfyui,test_ui,mod}.rs
 crates/adm-server/
   src/lib.rs                    # pub async fn serve(Opts) -> Result<(), AppError>
@@ -318,7 +318,7 @@ pub async fn download_model(ctx: &Ctx, args: DownloadModelArgs) -> Result<(), Ap
 
 - 全部 `app.emit(...)` → `ctx.emit(...)`，共 45 处 `model-log` + 其余 10 类事件（分布：`model_list.rs` 约 87 处调用点、`dgx_deploy.rs` 43 处、`settings.rs` 的 `pipe_emit`、`platform.rs` 1 处、`logger.rs` 1 处）。
 - `logger::model_log` 签名：`pub fn model_log(ctx: &Ctx, model_id: &str, level: &str, tag: &str, line: &str, source: &str)`。
-- `warmup.rs`、`platform.rs::startup_ensure_docker_permission` 的 `AppHandle` 全改 `&Arc<Ctx>`。
+- `platform.rs::startup_ensure_docker_permission` 的 `AppHandle` 全改 `&Arc<Ctx>`。
 
 ### 6.4 启动 / 关闭顺序（`adm-cli/src/cmd/serve.rs`）
 
@@ -472,7 +472,7 @@ export function onAuthLost(cb)                 // 401 时回调（用于弹登�
 模型列表
 - [ ] 远端清单 / 本地扫描（`.done`、`.part`）/ 机型过滤
 - [ ] 下载：进度、速度、断点续传、取消（杀进程组）、完成后自动拉镜像；镜像与权重互斥
-- [ ] 启动：vLLM / SGLang / 多机 / ComfyUI；重复点击被挡；预热 WARMUP 日志落盘
+- [ ] 启动：vLLM / SGLang / 多机 / ComfyUI；重复点击被挡
 - [ ] 停止、删除、打开 WebUI（远程访问地址正确）、测试页可对话、timings 正确
 
 视频生成

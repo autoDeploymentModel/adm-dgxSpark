@@ -75,7 +75,6 @@ scripts/docker/     ComfyUI/镜像构建脚本（不参与编译）
 - **参数权威源**：spark-arena/eugr 定制镜像 → `github.com/eugr/spark-vllm-docker`；官方镜像 → `docs.vllm.ai` + 镜像内 `vllm serve --help`。SGLang → 官方文档 + `sglang.launch_server --help`。
 - **多机硬规则**：no-Ray（`--distributed-executor-backend mp`）；`--nnodes/--node-rank/--master-addr/--master-port/--headless/--tensor-parallel-size` 由后端统一追加，用户 `vllm_flags` 里不要写；worker 先起、head 后起。
 - **启动防重**：`AppState.start_in_progress` + `StartGuard`；镜像与权重下载互斥（`pulling_images`）。
-- **预热**：就绪信号命中后 `warmup::spawn` 跑一组请求，把首轮 JIT 前移；失败只记日志。
 - **测试页 timings**：代理注入 `stream_options.include_usage`，在 `[DONE]` 前合成 llama.cpp 格式 `timings`（有单测）。
 - **DGX 直连部署**：`dgx_deploy_run` 7 步幂等 + 回滚；**绝不 `netplan apply`**；提权走 stdin 送密码，密码不进 argv；事件 detail 统一 `redact()`。
 - **Docker 权限**：本机与远端统一 `docker_perm` 探测（按 socket 实际属组），pkexec 仅在存在图形会话时尝试，否则返回可复制的终端命令。
