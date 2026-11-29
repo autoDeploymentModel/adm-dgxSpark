@@ -507,7 +507,7 @@ pub async fn pkexec_fix_docker_permission(
 ///    成功后复探一次确认「免注销即可用」，emit "sudo-permission-fixed"
 ///    （payload 带 group / verified / needLogout，前端按需提示，不再一律要求注销）。
 #[cfg(not(target_os = "windows"))]
-pub async fn startup_ensure_docker_permission(app: Arc<Ctx>) {
+pub async fn startup_ensure_docker_permission(app: std::sync::Arc<crate::Ctx>) {
     use crate::common::utils::docker_perm as dp;
 
     // 1) 应用已能免 sudo 使用 docker → 无需任何干预（也不打扰用户）
