@@ -300,7 +300,7 @@ pub async fn download_model(ctx: &Ctx, args: DownloadModelArgs) -> Result<(), Ap
 | `start_model` | `modelId`、`params: LaunchParams`、`device?`、`vllmImage?`、`vllmFlags?: Vec<String>`、`vllmEnv?: Vec<String>`、`extraMounts?: Vec<String>`、`engine?`、`engineImage?`、`engineCommand?: Vec<String>`、`engineReadyPatterns?: Vec<String>`、`engineReadyProbe?`、`engineReadyPath?` |
 | `delete_local_model`、`cancel_download` | `modelId` |
 | `save_settings` | `settings: Settings` |
-| `read_log` | `date?: String` |
+| `read_log` | `date?: String`、`format?: "text" \\| "jsonl"`（默认 text） |
 | `write_app_log` | `level`、`tag`、`message` |
 | `save_docker_mirror_config` | `mirrors: Vec<String>` |
 | `save_docker_proxy_config` | `proxy: String` |
@@ -552,6 +552,8 @@ P0 验证结果（Windows / debug 构建）：
 7. 测试页用**显式路由**而非 `nest`：`/test-ui`、`/test-ui/`、`/test-ui/{*rest}` 与根路径 `/props`、`/v1/*` 都指向 `test_ui::handle_any`，由它剥离前缀（axum `nest` 对尾斜杠 `/test-ui/` 不匹配）。
 8. CLI 的 HTTP 客户端改为 `reqwest::Client`（async）：blocking 版本在 tokio 运行时内会 panic（Cannot drop a runtime in a blocking context）。
 9. 构建目录迁回默认 `target/`；`src-tauri/`、`.cargo/config.toml`、`scripts/sign-windows.ps1`、`scripts/generate-icons.py` 已删除。
+10. 「设置 → 运行日志」实时刷新：面板可见时前端才订阅 `model-log`（离开面板退订），且用 `api.js` 新增的 `listenIsolated` **单开一条 SSE**，不重建主连接 topics，避免切换日志页时重连丢 `model-started`/`model-stopped`；事件只作刷新信号，内容仍从日志文件读取，另保留 2s 轮询兜底只落盘不 emit 的日志（设置保存 / Docker 操作等）。当天日志文件尚未生成时轮询不停，文件出现后自动切入；`logger::read_log` 只读文件尾部（最多 2MB / 5000 行），避免高频刷新整文件读入内存。
+11. **统一 JSONL 运行日志**（替代原纯文本 `YYYY-MM-DD.log`）：web / cli / docker / core 全部写入 `<data>/logs/YYYY-MM-DD.jsonl`，每行一个带 `source` / `category` / `tag` / `model_id` / `stream` / `extra` 的 JSON（schema 见 `doc/logging.md`）；旧 `.log` 只读兼容（raw/导出时逐行转换为 JSONL，`source/category=legacy`）。Web：RPC 写操作与错误、登录/退出、服务启停、前端异常上报；CLI：每条命令 start/end（`logs` / `version` 除外，避免日志读取自反馈）；Docker：容器 stdout/stderr、镜像操作、容器退出诊断（不再单独写 `model_exit_*.log` / 多机 `adm_*_rank_0.log`）。设置页仍展示格式化文本，导出改为 `.jsonl`；`adm logs --json` 输出原始 JSONL。
 
 ### 14.3 P0 落地文件
 

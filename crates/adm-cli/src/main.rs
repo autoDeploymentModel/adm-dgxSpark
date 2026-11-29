@@ -132,6 +132,7 @@ struct LogsArgs {
     /// 持续输出新增日志
     #[arg(long, short = 'f')]
     follow: bool,
+    /// 输出原始 JSONL（逐行 JSON，供 AI / 脚本分析）
     #[arg(long)]
     json: bool,
 }
@@ -167,18 +168,63 @@ enum ServiceCmd {
     },
 }
 
+fn cmd_meta(cmd: &Cmd) -> (&'static str, Option<String>) {
+    match cmd {
+        Cmd::Serve(_) => ("serve", None),
+        Cmd::Status(_) => ("status", None),
+        Cmd::Model { sub } => match sub {
+            ModelCmd::List { .. } => ("model.list", None),
+            ModelCmd::Start { model_id, .. } => ("model.start", Some(model_id.clone())),
+            ModelCmd::Stop => ("model.stop", None),
+            ModelCmd::Download { model_id } => ("model.download", Some(model_id.clone())),
+            ModelCmd::Cancel { model_id } => ("model.cancel", Some(model_id.clone())),
+        },
+        Cmd::Config { sub } => match sub {
+            ConfigCmd::Get { .. } => ("config.get", None),
+            // 配置键不是模型 ID：不要写进 model_id 字段，避免污染按模型聚合的日志分析
+            ConfigCmd::Set { .. } => ("config.set", None),
+        },
+        Cmd::Logs(_) => ("logs", None),
+        Cmd::Doctor(_) => ("doctor", None),
+        Cmd::Token(_) => ("token", None),
+        Cmd::Service { sub } => match sub {
+            ServiceCmd::Install { .. } => ("service.install", None),
+            ServiceCmd::Uninstall { .. } => ("service.uninstall", None),
+        },
+        Cmd::Version => ("version", None),
+    }
+}
+
 fn main() {
     let cli = Cli::parse();
     let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
         Ok(rt) => rt,
         Err(e) => {
             eprintln!("初始化运行时失败: {}", e);
+            adm_core::common::utils::logger::cli_event(
+                "ERROR",
+                &format!("初始化运行时失败: {}", e),
+                json!({"phase": "error", "exit": 1, "reason": "runtime_init_failed"}),
+            );
             std::process::exit(1);
         }
     };
 
+    let command = cli.cmd.unwrap_or(Cmd::Serve(ServeArgs::default()));
+    let (label, model_id) = cmd_meta(&command);
+    // 读取日志本身不再写日志，避免 `adm logs` 输出混入自己的调用记录
+    let log_cli = !matches!(label, "logs" | "version");
+    if log_cli {
+        adm_core::common::utils::logger::cli_event(
+            "INFO",
+            &format!("adm {} 开始", label),
+            json!({"command": label, "phase": "start", "model_id": model_id}),
+        );
+    }
+    let started = std::time::Instant::now();
+
     let code = runtime.block_on(async move {
-        match cli.cmd.unwrap_or(Cmd::Serve(ServeArgs::default())) {
+        match command {
             Cmd::Version => {
                 println!("adm {}", adm_core::VERSION);
                 0
@@ -201,6 +247,22 @@ fn main() {
             Cmd::Service { sub } => service(sub),
         }
     });
+
+    if log_cli {
+        let ms = started.elapsed().as_millis() as u64;
+        let level = if code == 0 { "INFO" } else { "ERROR" };
+        adm_core::common::utils::logger::cli_event(
+            level,
+            &format!("adm {} 退出 code={}（{}ms）", label, code, ms),
+            json!({
+                "command": label,
+                "phase": "end",
+                "exit": code,
+                "duration_ms": ms,
+                "model_id": model_id,
+            }),
+        );
+    }
 
     std::process::exit(code);
 }
@@ -318,6 +380,11 @@ fn report(r: Result<Value, String>) -> i32 {
 
 fn fail(msg: &str) -> i32 {
     eprintln!("{}", msg);
+    adm_core::common::utils::logger::cli_event(
+        "ERROR",
+        msg,
+        json!({"phase": "error", "exit": 1}),
+    );
     1
 }
 
@@ -393,6 +460,11 @@ fn print_setting(v: &Value, key: Option<&str>) {
             Some(x) => println!("{}", x),
             None => {
                 eprintln!("配置项不存在: {}", k);
+                adm_core::common::utils::logger::cli_event(
+                    "ERROR",
+                    &format!("配置项不存在: {}", k),
+                    json!({"phase": "error", "exit": 4, "reason": "config_key_missing", "key": k}),
+                );
                 std::process::exit(4);
             }
         },
@@ -413,43 +485,64 @@ fn apply_setting(mut cur: Value, key: &str, value: &str) -> Result<Value, String
 
 async fn logs(args: LogsArgs) -> i32 {
     let date = args.date.clone().unwrap_or_else(adm_core::common::utils::logger::today_str);
-    if args.json {
-        match adm_core::common::utils::logger::read_log(&date) {
-            Ok(text) => {
-                println!("{}", json!({ "date": date, "content": text }));
-                0
-            }
-            Err(e) => fail(&e.to_string()),
-        }
-    } else if args.follow {
-        let path = match adm_core::common::utils::logger::get_log_dir() {
-            Ok(d) => d.join(format!("{}.log", date)),
+    if args.follow {
+        let path = match adm_core::common::utils::logger::active_log_path(&date) {
+            Ok(p) => p,
             Err(e) => return fail(&e.to_string()),
         };
         println!("== 跟踪 {}（Ctrl+C 退出）==", path.display());
         use std::io::{Read, Seek, SeekFrom, Write};
         let mut offset: u64 = 0;
+        // 半行缓存：写入方可随时追加，按 \n 切出完整记录再输出
+        let mut pending = String::new();
         loop {
             if let Ok(mut f) = std::fs::File::open(&path) {
                 if f.seek(SeekFrom::Start(offset)).is_ok() {
                     let mut buf = Vec::new();
                     if f.read_to_end(&mut buf).is_ok() && !buf.is_empty() {
                         offset += buf.len() as u64;
-                        print!("{}", String::from_utf8_lossy(&buf));
-                        let _ = std::io::stdout().flush();
+                        pending.push_str(&String::from_utf8_lossy(&buf));
+                        while let Some(pos) = pending.find('\n') {
+                            let line: String = pending.drain(..=pos).collect();
+                            let line = line.trim_end_matches(|c| c == '\r' || c == '\n');
+                            print_log_line(line, args.json);
+                        }
                     }
                 }
             }
+            let _ = std::io::stdout().flush();
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
-    } else {
-        match adm_core::common::utils::logger::read_log(&date) {
+    } else if args.json {
+        // 原始 JSONL：逐行 JSON，可直接交给 AI / jq 分析
+        match adm_core::common::utils::logger::read_log_raw(&date) {
             Ok(text) => {
-                println!("{}", text);
+                print!("{}", text);
                 0
             }
             Err(e) => fail(&e.to_string()),
         }
+    } else {
+        match adm_core::common::utils::logger::read_log(&date) {
+            Ok(text) => {
+                print!("{}", text);
+                0
+            }
+            Err(e) => fail(&e.to_string()),
+        }
+    }
+}
+
+/// `adm logs` 单行输出：JSONL 默认转旧版可读文本；`--json` 原样输出合法 JSON 行
+fn print_log_line(line: &str, raw_json: bool) {
+    if raw_json {
+        if serde_json::from_str::<Value>(line).is_ok() {
+            println!("{}", line);
+        }
+    } else if line.trim_start().starts_with('{') {
+        println!("{}", adm_core::common::utils::logger::format_jsonl_line(line));
+    } else {
+        println!("{}", line);
     }
 }
 
@@ -472,6 +565,11 @@ fn token(args: TokenArgs) -> i32 {
         }
         Err(_) => {
             eprintln!("token 尚未生成（首次 `adm-dgxSpark serve` 时自动创建）：{}", path.display());
+            adm_core::common::utils::logger::cli_event(
+                "WARN",
+                &format!("token 尚未生成：{}", path.display()),
+                json!({"phase": "error", "exit": 4}),
+            );
             4
         }
     }

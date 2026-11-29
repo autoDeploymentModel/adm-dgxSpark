@@ -301,9 +301,34 @@
 
   <script type="module">
     // ===== 全局基础设施（HTTP RPC + SSE，见 web/api.js） =====
-    const { invoke, listen } = await import("./api.js");
+    const { invoke, listen, listenIsolated } = await import("./api.js");
     window.__adm_invoke = invoke;
     window.__adm_listen = listen;
+    window.__adm_listen_isolated = listenIsolated;
+
+    // ===== 前端异常统一写入运行日志（source=web，JSONL 文件）=====
+    // 限流：每分钟最多 20 条，避免异常风暴/日志自反馈
+    let webLogBudget = 20;
+    setInterval(function() { webLogBudget = 20; }, 60000);
+    function reportWebError(kind, detail) {
+      if (webLogBudget <= 0) return;
+      webLogBudget -= 1;
+      try {
+        invoke("write_app_log", {
+          level: "ERROR",
+          tag: "WEB",
+          message: kind + ": " + String(detail || "").slice(0, 4000),
+        }).catch(function() {});
+      } catch (_) {}
+    }
+    window.addEventListener("error", function(e) {
+      const where = e && e.filename ? " @ " + e.filename + ":" + (e.lineno || 0) : "";
+      reportWebError("前端异常", (e && e.message ? e.message : "unknown") + where);
+    });
+    window.addEventListener("unhandledrejection", function(e) {
+      const reason = e && e.reason ? (e.reason.stack || e.reason) : "unknown";
+      reportWebError("未处理的 Promise 拒绝", reason);
+    });
 
     // 预加载 i18n 模块并同步绑定 t()（顶层 await，后续所有动态文本走 t）
     const _i18n = await import("./i18n.js");
@@ -595,6 +620,12 @@
               st.runningModelId = null;
               st.runningModelPort = null;
               st.startingModelId = null;
+              // 异常退出（OOM/崩溃/被外部删除）后端会带 reason：全局提示一次，
+              // 避免「日志显示启动成功，页面却显示未启动且 docker 里也没有容器」无从解释
+              if (p.reason) {
+                st.lastModelExitReason = p.reason;
+                showGlobalToast(t("模型已退出：") + p.reason);
+              }
               break;
             }
             case "model-error": {

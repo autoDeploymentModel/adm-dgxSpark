@@ -456,18 +456,6 @@ const template = `
 
 let unlisteners = []; // kept for compat, no longer used (events handled globally)
 
-// 模型日志批量写入（避免每行 stdout 一次 invoke）
-let pendingLogLines = [];
-let logFlushTimer = null;
-function flushLogLines() {
-  if (pendingLogLines.length === 0) { logFlushTimer = null; return; }
-  var batch = pendingLogLines.splice(0);
-  logFlushTimer = null;
-  batch.forEach(function(item) {
-    try { invoke()("write_app_log", { level: item.level, tag: "MODEL", message: item.line }); } catch (_) {}
-  });
-}
-
 const invoke = () => window.__adm_invoke;
 const listen = () => window.__adm_listen;
 const S = () => window.__adm_state;
@@ -1088,15 +1076,6 @@ async function handleTauriEvent(type, payload) {
         startBtn.dataset.pullPct = progress;
       }
       updateProgressBar(model_id, progress);
-      break;
-    }
-    case "model-log": {
-      if (payload && payload.line) {
-        pendingLogLines.push({ level: payload.source === "stderr" ? "WARN" : "INFO", line: payload.line });
-        if (!logFlushTimer) {
-          logFlushTimer = setTimeout(flushLogLines, 500);
-        }
-      }
       break;
     }
     case "model-started":

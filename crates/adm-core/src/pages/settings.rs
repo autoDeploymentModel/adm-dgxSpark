@@ -8,7 +8,7 @@ use crate::dbg_log;
 
 // ===== Tauri Command =====
 pub async fn save_settings(app: Arc<Ctx>, settings: Settings) -> Result<(), AppError> {
-    dbg_log!("save_settings called with: {:?}", settings);
+    dbg_log!("save_settings called");
     // 持有 config 写锁：防止 read-modify-write 并发互相覆盖
     let state = app.st();
     let _lock = state.config_write_lock.lock().map_err(|e| e.to_string())?;
@@ -17,7 +17,7 @@ pub async fn save_settings(app: Arc<Ctx>, settings: Settings) -> Result<(), AppE
 
     let json = serde_json::to_string_pretty(&settings).map_err(|e| AppError::msg(format!("序列化配置失败: {}", e)))?;
     dbg_log!("Writing config.json to: {:?}", config_path);
-    dbg_log!("config.json content: {}", json);
+    dbg_log!("config.json 序列化完成：{} bytes", json.len());
     
     // 直接写入目标文件，避免 macOS 上 rename 操作可能因文件系统属性/权限/沙盒问题失败
     std::fs::write(&config_path, &json).map_err(|e| AppError::msg(format!("写入配置文件失败: {}", e)))?;
@@ -54,15 +54,20 @@ pub async fn get_app_version(_app: Arc<Ctx>) -> Result<String, AppError> {
     let version = crate::VERSION.to_string();
     Ok(version)
 }
-pub async fn read_log(date: Option<String>) -> Result<String, AppError> {
+pub async fn read_log(date: Option<String>, format: Option<String>) -> Result<String, AppError> {
     let d = date.unwrap_or_else(|| crate::common::utils::logger::today_str());
-    crate::common::utils::logger::read_log(&d)
+    match format.as_deref() {
+        // 原始 JSONL：导出 / AI 分析；默认返回旧版可读文本供设置页展示
+        Some("jsonl") | Some("raw") => crate::common::utils::logger::read_log_raw(&d),
+        _ => crate::common::utils::logger::read_log(&d),
+    }
 }
 pub async fn list_log_dates() -> Result<Vec<String>, AppError> {
     crate::common::utils::logger::list_log_dates()
 }
 pub async fn write_app_log(level: String, tag: String, message: String) -> Result<(), AppError> {
-    crate::common::utils::logger::write_log(&level, &tag, &message);
+    // 前端上报的日志统一标记 source=web，tag 保留（MODEL/WEB/...）用于业务分类
+    crate::common::utils::logger::web_log(&level, &tag, &message);
     Ok(())
 }
 

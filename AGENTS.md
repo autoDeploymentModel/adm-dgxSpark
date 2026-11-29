@@ -52,8 +52,8 @@ scripts/docker/     ComfyUI/镜像构建脚本（不参与编译）
 ## Rust 侧约定
 
 - 命令签名：`pub async fn xxx(ctx: Arc<Ctx>, args...) -> Result<T, AppError>`；CLI 与 HTTP 复用同一批函数。
-- 事件出口只有 `ctx.emit(topic, json!({...}))`；面向用户的模型/容器日志走 `logger::model_log(&ctx, ...)`（先落盘再 emit）。
-- 数据目录：Linux `~/.local/share/com.adm.be/`，Windows 可执行文件同目录，`ADM_DATA_DIR` 可覆盖；配置 `config.json`、模型 `models/`、日志 `logs/`。
+- 事件出口只有 `ctx.emit(topic, json!({...}))`；面向用户的模型/容器日志走 `logger::model_log(&ctx, ...)`（先落盘 JSONL 再 emit，含 `model_id`/`stream`）。
+- 数据目录：Linux `~/.local/share/com.adm.be/`，Windows 可执行文件同目录，`ADM_DATA_DIR` 可覆盖；配置 `config.json`、模型 `models/`、日志 `logs/YYYY-MM-DD.jsonl`（Linux 在 `<data>/logs`，Windows 在 `~/.adm-be/logs`；统一 JSONL，source=web/cli/docker/core）。
 - 不要给事件改名或改字段：前端按名订阅（见下表）。
 
 ### 事件（名字/字段不可改）
@@ -97,5 +97,6 @@ scripts/docker/     ComfyUI/镜像构建脚本（不参与编译）
 | `doc/web-cli-implementation-spec.md` | 实施规格与进度（HTTP/SSE/CLI 契约、任务分解、偏差记录） |
 | `doc/web-cli.md` | 部署与运维（systemd / 反代 / token / 排障） |
 | `doc/dgx-direct-zero-deploy-plan.md` | DGX 双机直连部署方案 |
+| `doc/logging.md` | 统一 JSONL 运行日志：schema、分类、jq 查询与 AI 分析用法 |
 | `doc/minimax-h3-single-node-deploy-plan.md` | MiniMax-H3（ComfyUI）方案 |
 | `doc/model.json` | 模型清单示例 |

@@ -23,6 +23,17 @@ pub async fn proxy_url(app: &Arc<Ctx>) -> String {
     }
 }
 
+/// 日志脱敏：`scheme://user:pass@host` → `scheme://***@host`
+fn redact_proxy(raw: &str) -> String {
+    if let Some(pos) = raw.find("://") {
+        let (scheme, rest) = raw.split_at(pos + 3);
+        if let Some(at) = rest.rfind('@') {
+            return format!("{}***@{}", scheme, &rest[at + 1..]);
+        }
+    }
+    raw.to_string()
+}
+
 /// 构造 reqwest 代理（模型 / SD 文件下载客户端用）。
 /// 未配置返回 None；地址无效时写 WARN 日志并按未配置处理（不阻塞下载）。
 pub async fn reqwest_proxy(app: &Arc<Ctx>) -> Option<reqwest::Proxy> {
@@ -32,11 +43,11 @@ pub async fn reqwest_proxy(app: &Arc<Ctx>) -> Option<reqwest::Proxy> {
     }
     match reqwest::Proxy::all(raw.clone()) {
         Ok(p) => {
-            crate::common::utils::logger::write_log("INFO", "PROXY", &format!("模型下载走代理: {}", raw));
+            crate::common::utils::logger::write_log("INFO", "PROXY", &format!("模型下载走代理: {}", redact_proxy(&raw)));
             Some(p)
         }
         Err(e) => {
-            crate::common::utils::logger::write_log("WARN", "PROXY", &format!("代理地址 {} 无效，下载走直连: {}", raw, e));
+            crate::common::utils::logger::write_log("WARN", "PROXY", &format!("代理地址 {} 无效，下载走直连: {}", redact_proxy(&raw), e));
             None
         }
     }

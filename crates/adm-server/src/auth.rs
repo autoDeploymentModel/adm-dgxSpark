@@ -163,7 +163,15 @@ pub async fn login(
 ) -> Response {
     let ip = addr.ip().to_string();
     match srv.auth.issue_session(&ip, req.token.trim()) {
-        Ok(sid) => (
+        Ok(sid) => {
+            adm_core::common::utils::logger::web_event(
+                "INFO",
+                adm_core::common::utils::logger::category::AUTH,
+                "AUTH",
+                &format!("登录成功 ip={}", ip),
+                json!({"event": "login.ok", "ip": ip}),
+            );
+            (
             StatusCode::OK,
             [(
                 header::SET_COOKIE,
@@ -174,22 +182,52 @@ pub async fn login(
             )],
             Json(json!({"ok": true, "data": {"authed": true}})),
         )
-            .into_response(),
-        Err(LoginError::RateLimited) => (
+            .into_response()
+        }
+        Err(LoginError::RateLimited) => {
+            adm_core::common::utils::logger::web_event(
+                "WARN",
+                adm_core::common::utils::logger::category::AUTH,
+                "AUTH",
+                &format!("登录被限速 ip={}", ip),
+                json!({"event": "login.rate_limited", "ip": ip}),
+            );
+            (
             StatusCode::TOO_MANY_REQUESTS,
             Json(json!({"ok": false, "code": "rate_limited", "error": "too many attempts, retry later"})),
         )
-            .into_response(),
-        Err(LoginError::BadToken) => (
+            .into_response()
+        }
+        Err(LoginError::BadToken) => {
+            adm_core::common::utils::logger::web_event(
+                "WARN",
+                adm_core::common::utils::logger::category::AUTH,
+                "AUTH",
+                &format!("登录失败（token 无效） ip={}", ip),
+                json!({"event": "login.bad_token", "ip": ip}),
+            );
+            (
             StatusCode::UNAUTHORIZED,
             Json(json!({"ok": false, "code": "unauthorized", "error": "token 无效"})),
         )
-            .into_response(),
+            .into_response()
+        }
     }
 }
 
-pub async fn logout(State(srv): State<Arc<AppSrv>>, headers: HeaderMap) -> Response {
+pub async fn logout(
+    State(srv): State<Arc<AppSrv>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
     srv.auth.revoke(&headers);
+    adm_core::common::utils::logger::web_event(
+        "INFO",
+        adm_core::common::utils::logger::category::AUTH,
+        "AUTH",
+        &format!("退出登录 ip={}", addr.ip()),
+        json!({"event": "logout", "ip": addr.ip().to_string()}),
+    );
     (
         StatusCode::OK,
         [(

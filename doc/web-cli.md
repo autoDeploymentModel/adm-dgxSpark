@@ -86,7 +86,7 @@ adm-dgxSpark model stop
 adm-dgxSpark model download <id> | cancel <id>
 adm-dgxSpark config get [key]                 # 读配置（无服务时直接读 config.json）
 adm-dgxSpark config set <key> <json|string>
-adm-dgxSpark logs [--date YYYY-MM-DD] [-f] [--json]
+adm-dgxSpark logs [--date YYYY-MM-DD] [-f] [--json]  # --json 输出原始 JSONL
 adm-dgxSpark doctor [--json]                  # docker/GPU/token/残留容器自检
 adm-dgxSpark token [--rotate]
 adm-dgxSpark service install|uninstall [--print]
@@ -113,7 +113,7 @@ RPC 成功：`{"ok":true,"data":...}`；失败：`{"ok":false,"code":"...","erro
 
 - 配置：`<data>/config.json`（模型启动参数、多机节点表、代理、语言等）
 - 模型：`<data>/models/<model_id>/`（含 `.done`）
-- 日志：`<data>/logs/YYYY-MM-DD.log`（保留 7 天），格式 `[时间] [级别] [标签] 内容`
+- 日志：`<data>/logs/YYYY-MM-DD.jsonl`（一天一个文件，保留 7 天），统一 JSONL：`source=web|cli|docker|core` + `category` / `tag` / `model_id` / `stream` 分类；旧版 `.log` 只读兼容。设置页展示为格式化文本、导出 `.jsonl`；`adm-dgxSpark logs --json` 输出原始 JSONL。格式与 jq 示例见 [`logging.md`](logging.md)。
 - 会话：`<data>/sessions.json`；pid：`<data>/adm.pid`
 
 ## 8. 排障

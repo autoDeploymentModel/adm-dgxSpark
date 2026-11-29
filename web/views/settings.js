@@ -634,6 +634,13 @@ function switchPanel(panelId) {
   document.querySelectorAll(".panel").forEach((el) => el.classList.remove("active"));
   document.querySelector('[data-panel="' + panelId + '"]').classList.add("active");
   document.getElementById("panel-" + panelId).classList.add("active");
+  // 运行日志：仅在面板可见时订阅 model-log 并轮询（日志量大，离开即退订）
+  if (panelId === "logs") {
+    loadLogDates();
+    startLogWatch();
+  } else {
+    stopLogWatch();
+  }
 }
 
 function showToast(message, isError) {
@@ -1244,9 +1251,19 @@ function goBack() { location.hash = "#/list"; }
 
 // ===== 运行日志 =====
 
-// 实时日志轮询（仅当天日志自动刷新，其他日期静态展示）
+// 运行日志：面板可见时订阅 model-log 事件即时刷新（日志量大的主题缺省不进 SSE），
+// 同时保留低频文件轮询兜底非 model-log 写入（设置保存 / Docker 操作等只落盘不 emit 的日志）。
 const LOG_POLL_MS = 2000;
+const LOG_LIVE_DEBOUNCE_MS = 400;
 let logPollTimer = null;
+let logLiveTimer = null;
+let logLiveUnsub = null;
+let logPollBusy = false;
+let logReadSeq = 0;
+// 用户手动选了历史日期后不再自动跳回最新一天；重新进入日志面板时恢复自动跟随
+let logDatePinned = false;
+// 服务端最新日志日期（按服务端本地日期；远程客户端时区不同也能正确跟随）
+let logLatestDate = "";
 
 function todayStr() {
   const d = new Date();
@@ -1255,50 +1272,113 @@ function todayStr() {
   return d.getFullYear() + "-" + m + "-" + day;
 }
 
-function stopLogPolling() {
-  if (logPollTimer) { clearInterval(logPollTimer); logPollTimer = null; }
+function logsPanelActive() {
+  const panel = document.getElementById("panel-logs");
+  return !!(panel && panel.classList.contains("active"));
 }
 
-// 选中日期为今天时开启轮询，否则停止；date 为空（读取默认今天）也开启
-function syncLogPolling(date) {
+function stopLogPolling() {
+  if (logPollTimer) { clearInterval(logPollTimer); logPollTimer = null; }
+  if (logLiveTimer) { clearTimeout(logLiveTimer); logLiveTimer = null; }
+}
+
+function stopLogWatch() {
   stopLogPolling();
-  if (!date || date === todayStr()) {
-    logPollTimer = setInterval(function () { loadLogContent(date, true); }, LOG_POLL_MS);
+  if (logLiveUnsub) { logLiveUnsub(); logLiveUnsub = null; }
+}
+
+// 面板激活：起轮询；model-log 订阅已存在则复用，离开由 stopLogWatch 统一退订
+function startLogWatch() {
+  stopLogPolling();
+  logDatePinned = false;
+  logPollTimer = setInterval(pollLogsOnce, LOG_POLL_MS);
+  if (!logLiveUnsub && typeof window.__adm_listen_isolated === "function") {
+    logLiveUnsub = window.__adm_listen_isolated("model-log", onModelLogEvent);
   }
 }
 
-async function loadLogDates() {
+// model-log 每个容器输出行都会发一次：合并成一次读文件，避免高频 RPC
+function onModelLogEvent(event) {
+  const payload = event && event.payload;
+  if (!payload || !payload.line || !logsPanelActive() || logLiveTimer) return;
+  logLiveTimer = setTimeout(function () {
+    logLiveTimer = null;
+    const sel = document.getElementById("log-date-select");
+    const date = sel ? sel.value : "";
+    // 还没有日志 / 自动跟随模式下落后于服务端最新日期：重新枚举并切到最新
+    if (!date) { loadLogDates(true); return; }
+    if (date !== logLatestDate) {
+      if (!logDatePinned) loadLogDates(true);
+      return; // 用户手动查看历史日期：不刷新
+    }
+    loadLogContent(date, true);
+  }, LOG_LIVE_DEBOUNCE_MS);
+}
+
+async function pollLogsOnce() {
+  if (!logsPanelActive()) { stopLogWatch(); return; }
+  if (logPollBusy) return;
+  logPollBusy = true;
+  try {
+    const sel = document.getElementById("log-date-select");
+    const date = sel ? sel.value : "";
+    if (!date) { await loadLogDates(true); return; }
+    if (date !== logLatestDate) {
+      if (!logDatePinned) await loadLogDates(true);
+      return;
+    }
+    await loadLogContent(date, true);
+  } finally {
+    logPollBusy = false;
+  }
+}
+
+async function loadLogDates(isPoll) {
   try {
     const dates = await invoke()("list_log_dates");
     const select = document.getElementById("log-date-select");
     if (!select) return;
-    select.innerHTML = "";
+    const pre = document.getElementById("log-content");
     if (dates.length === 0) {
-      stopLogPolling();
+      // 不清定时器：模型启动后当天日志文件才出现，轮询会把它带出来
+      logLatestDate = "";
       select.innerHTML = '<option value="">' + _t("暂无日志") + '</option>';
-      document.getElementById("log-content").textContent = _t("暂无日志");
+      if (pre && pre.textContent !== _t("暂无日志")) pre.textContent = _t("暂无日志");
       return;
     }
+    logLatestDate = dates[0];
+    const prev = isPoll ? select.value : "";
+    select.innerHTML = "";
     dates.forEach(function(d) {
       var opt = document.createElement("option");
       opt.value = d;
       opt.textContent = d;
       select.appendChild(opt);
     });
-    loadLogContent(dates[0]);
-    syncLogPolling(dates[0]);
+    // 自动跟随：服务端出现更新的日志就切过去；用户手动选过的日期保持不变
+    if (!logDatePinned) select.value = logLatestDate;
+    else if (prev && dates.indexOf(prev) !== -1) select.value = prev;
+    else select.value = logLatestDate;
+    // 轮询仅在选中日期变化或此前还没有日志时补加载，避免覆盖用户上翻的历史
+    if (!isPoll || !prev || select.value !== prev) loadLogContent(select.value);
   } catch (e) {
     console.error("[settings] 加载日志日期失败:", e);
-    document.getElementById("log-content").textContent = _t("加载失败: ") + e;
+    if (!isPoll) {
+      const pre = document.getElementById("log-content");
+      if (pre) pre.textContent = _t("加载失败: ") + e;
+    }
   }
 }
 
 async function loadLogContent(date, isPoll) {
   const pre = document.getElementById("log-content");
   if (!pre) return;
+  const seq = ++logReadSeq;
   if (!isPoll) pre.textContent = _t("加载中...");
   try {
     const content = await invoke()("read_log", { date: date });
+    // 并发读取（事件触发 + 轮询/手动刷新）只保留最新一次结果，避免旧内容覆盖新内容
+    if (seq !== logReadSeq) return;
     const text = content || _t("暂无日志");
     // 轮询时内容未变不重绘（避免闪烁/打断滚动）；手动加载总是刷新
     if (isPoll && pre.textContent === text) return;
@@ -1307,7 +1387,7 @@ async function loadLogContent(date, isPoll) {
     pre.textContent = text;
     if (!isPoll || nearBottom) pre.scrollTop = pre.scrollHeight;
   } catch (e) {
-    if (!isPoll) pre.textContent = _t("加载失败: ") + e;
+    if (seq === logReadSeq && !isPoll) pre.textContent = _t("加载失败: ") + e;
   }
 }
 
@@ -1463,11 +1543,6 @@ export default {
     document.getElementById("confirm-cancel-btn").addEventListener("click", function() { closeConfirmDialog(false); });
     document.getElementById("confirm-ok-btn").addEventListener("click", function() { closeConfirmDialog(true); });
 
-    // 运行日志
-    var navLogs = document.getElementById("nav-logs");
-    if (navLogs) {
-      navLogs.addEventListener("click", function() { loadLogDates(); });
-    }
     // Docker 镜像配置：进入面板时加载当前 daemon.json 配置
     var navMirror = document.getElementById("nav-docker-mirror");
     if (navMirror) {
@@ -1489,20 +1564,22 @@ export default {
     var logRefresh = document.getElementById("log-refresh-btn");
     if (logRefresh) logRefresh.addEventListener("click", function() {
       var sel = document.getElementById("log-date-select");
-      loadLogContent(sel ? sel.value : null);
+      if (sel && sel.value) loadLogContent(sel.value);
+      else loadLogDates();
     });
     var logExportBtn = document.getElementById("log-export-btn");
     if (logExportBtn) logExportBtn.addEventListener("click", async function() {
       var sel = document.getElementById("log-date-select");
-      var date = sel && sel.value ? sel.value : todayStr();
+      var date = sel && sel.value ? sel.value : (logLatestDate || todayStr());
       try {
-        var content = await invoke()("read_log", { date: date });
+        // 导出原始 JSONL（供 AI/脚本分析）；页面展示仍是可读文本
+        var content = await invoke()("read_log", { date: date, format: "jsonl" });
         if (!content || !String(content).trim()) { showToast(_t("暂无日志")); return; }
-        var blob = new Blob([String(content)], { type: "text/plain;charset=utf-8" });
+        var blob = new Blob([String(content)], { type: "application/x-ndjson;charset=utf-8" });
         var url = URL.createObjectURL(blob);
         var a = document.createElement("a");
         a.href = url;
-        a.download = "adm-log-" + date + ".log";
+        a.download = "adm-log-" + date + ".jsonl";
         document.body.appendChild(a);
         a.click();
         document.body.removeChild(a);
@@ -1530,13 +1607,12 @@ export default {
         document.getElementById("log-content").textContent = _t("暂无日志");
         var sel = document.getElementById("log-date-select");
         if (sel) sel.innerHTML = '<option value="">' + _t("暂无日志") + '</option>';
-        stopLogPolling();
         showToast(_t("日志已清空"));
       } catch (e) { showToast(_t("清空失败: ") + e, true); }
     });
     var logDateSel = document.getElementById("log-date-select");
     if (logDateSel) logDateSel.addEventListener("change", function() {
-      syncLogPolling(this.value);
+      logDatePinned = true;
       loadLogContent(this.value);
     });
 
@@ -1633,7 +1709,7 @@ export default {
   },
   unmount() {
     console.log("[settings] unmount()");
-    stopLogPolling();
+    stopLogWatch();
   },
   handleTauriEvent
 };

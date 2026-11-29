@@ -7,7 +7,7 @@ use crate::common::utils::download::download_with_resume;
 use crate::bail;
 use crate::dbg_log;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// 下载实时速度跟踪器：0.5s 窗口内累计字节求平均，返回 bytes/s。
@@ -2629,56 +2629,117 @@ fn build_common_docker_prefix(
     args
 }
 
+/// 模型清单 vllm_flags 已声明的 flag 键集合（去 `--` 前缀、小写归一）。
+/// 设置页参数只补「清单未声明的键」：同一个 key 注入两次会让 vLLM 打印
+/// `Found duplicate keys --xxx`（DeepSeek-V4-Flash 启动日志里的 `--block-size`
+/// 就是设置页默认 256 与清单 `--block-size 256` 各注入一次），而且两处取值不一致时
+/// 最终生效值取决于解析顺序，等于设置页在悄悄覆盖/被覆盖。
+fn manifest_flag_keys(vllm_flags: &Option<Vec<String>>) -> HashSet<String> {
+    let mut keys = HashSet::new();
+    for raw in vllm_flags.as_deref().unwrap_or(&[]) {
+        for token in raw.split_whitespace() {
+            if let Some(key) = token.strip_prefix("--") {
+                if !key.is_empty() {
+                    keys.insert(key.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    keys
+}
+
+/// 追加一条设置页/额外参数 flag；模型清单已声明同名键时跳过并记入 `skipped`。
+fn push_flag_if_absent(
+    args: &mut Vec<String>,
+    manifest_keys: &HashSet<String>,
+    key: &str,
+    value: Option<String>,
+    skipped: &mut Vec<String>,
+) {
+    if manifest_keys.contains(key) {
+        skipped.push(format!("--{}", key));
+        return;
+    }
+    args.push(format!("--{}", key));
+    if let Some(v) = value {
+        args.push(v);
+    }
+}
+
+/// 设置页参数被清单同名 flag 覆盖时统一记一条日志（否则「设置了却没生效」无从排查）。
+fn log_skipped_flags(engine: &str, skipped: &[String]) {
+    if skipped.is_empty() {
+        return;
+    }
+    crate::common::utils::logger::write_log(
+        "INFO",
+        "MODEL",
+        &format!(
+            "设置页 {} 参数与模型清单 vllm_flags 重名，按清单取值（跳过重复 flag）：{}",
+            engine,
+            skipped.join(" ")
+        ),
+    );
+}
+
 /// 把 vllm_args 拼接为 `--key value` 追加到 args；规则同 start_vllm_docker（仅非空/非默认值）。
 /// `ctx_size`：设置页 launch_params.ctx_size（>0 时追加 `--max-model-len`，0/None = 模型自带默认）。
+/// `manifest_keys`：模型清单 vllm_flags 已声明的键，命中即跳过（清单为权威源）。
 /// 全大写 KEY=VALUE 行视为环境变量误填，跳过并提示（避免误写成 --NCCL_DEBUG 之类 CLI 参数）。
-fn push_vllm_args(args: &mut Vec<String>, vllm_args: &VllmArgs, ctx_size: Option<i32>) {
+/// 返回被跳过的键（调用方据此写日志，避免重复 flag 静默生效）。
+fn push_vllm_args(
+    args: &mut Vec<String>,
+    vllm_args: &VllmArgs,
+    ctx_size: Option<i32>,
+    manifest_keys: &HashSet<String>,
+) -> Vec<String> {
+    let mut skipped: Vec<String> = Vec::new();
     if let Some(ctx) = ctx_size {
         if ctx > 0 {
-            args.extend(["--max-model-len".to_string(), ctx.to_string()]);
+            push_flag_if_absent(args, manifest_keys, "max-model-len", Some(ctx.to_string()), &mut skipped);
         }
     }
     if vllm_args.tensor_parallel_size > 1 {
-        args.extend(["--tensor-parallel-size".to_string(), vllm_args.tensor_parallel_size.to_string()]);
+        push_flag_if_absent(args, manifest_keys, "tensor-parallel-size", Some(vllm_args.tensor_parallel_size.to_string()), &mut skipped);
     }
     if vllm_args.gpu_memory_utilization > 0.0 {
-        args.extend(["--gpu-memory-utilization".to_string(), format!("{}", vllm_args.gpu_memory_utilization)]);
+        push_flag_if_absent(args, manifest_keys, "gpu-memory-utilization", Some(format!("{}", vllm_args.gpu_memory_utilization)), &mut skipped);
     }
     if !vllm_args.quantization.is_empty() {
-        args.extend(["--quantization".to_string(), vllm_args.quantization.clone()]);
+        push_flag_if_absent(args, manifest_keys, "quantization", Some(vllm_args.quantization.clone()), &mut skipped);
     }
     if !vllm_args.kv_cache_dtype.is_empty() {
-        args.extend(["--kv-cache-dtype".to_string(), vllm_args.kv_cache_dtype.clone()]);
+        push_flag_if_absent(args, manifest_keys, "kv-cache-dtype", Some(vllm_args.kv_cache_dtype.clone()), &mut skipped);
     }
     if !vllm_args.reasoning_parser.is_empty() {
-        args.extend(["--reasoning-parser".to_string(), vllm_args.reasoning_parser.clone()]);
+        push_flag_if_absent(args, manifest_keys, "reasoning-parser", Some(vllm_args.reasoning_parser.clone()), &mut skipped);
     }
     if !vllm_args.tool_call_parser.is_empty() {
-        args.extend(["--tool-call-parser".to_string(), vllm_args.tool_call_parser.clone()]);
+        push_flag_if_absent(args, manifest_keys, "tool-call-parser", Some(vllm_args.tool_call_parser.clone()), &mut skipped);
     }
     if vllm_args.trust_remote_code {
-        args.push("--trust-remote-code".to_string());
+        push_flag_if_absent(args, manifest_keys, "trust-remote-code", None, &mut skipped);
     }
     if vllm_args.enable_auto_tool_choice {
-        args.push("--enable-auto-tool-choice".to_string());
+        push_flag_if_absent(args, manifest_keys, "enable-auto-tool-choice", None, &mut skipped);
     }
     if !vllm_args.distributed_executor_backend.is_empty() {
-        args.extend(["--distributed-executor-backend".to_string(), vllm_args.distributed_executor_backend.clone()]);
+        push_flag_if_absent(args, manifest_keys, "distributed-executor-backend", Some(vllm_args.distributed_executor_backend.clone()), &mut skipped);
     }
     if !vllm_args.load_format.is_empty() {
-        args.extend(["--load-format".to_string(), vllm_args.load_format.clone()]);
+        push_flag_if_absent(args, manifest_keys, "load-format", Some(vllm_args.load_format.clone()), &mut skipped);
     }
     if vllm_args.block_size > 0 {
-        args.extend(["--block-size".to_string(), vllm_args.block_size.to_string()]);
+        push_flag_if_absent(args, manifest_keys, "block-size", Some(vllm_args.block_size.to_string()), &mut skipped);
     }
     if !vllm_args.tokenizer_mode.is_empty() {
-        args.extend(["--tokenizer-mode".to_string(), vllm_args.tokenizer_mode.clone()]);
+        push_flag_if_absent(args, manifest_keys, "tokenizer-mode", Some(vllm_args.tokenizer_mode.clone()), &mut skipped);
     }
     if vllm_args.max_num_seqs > 0 {
-        args.extend(["--max-num-seqs".to_string(), vllm_args.max_num_seqs.to_string()]);
+        push_flag_if_absent(args, manifest_keys, "max-num-seqs", Some(vllm_args.max_num_seqs.to_string()), &mut skipped);
     }
     if vllm_args.max_num_batched_tokens != 0 {
-        args.extend(["--max-num-batched-tokens".to_string(), vllm_args.max_num_batched_tokens.to_string()]);
+        push_flag_if_absent(args, manifest_keys, "max-num-batched-tokens", Some(vllm_args.max_num_batched_tokens.to_string()), &mut skipped);
     }
     for line in vllm_args.extra_args.lines() {
         let line = line.trim();
@@ -2698,19 +2759,19 @@ fn push_vllm_args(args: &mut Vec<String>, vllm_args: &VllmArgs, ctx_size: Option
                         );
                         continue;
                     }
-                    args.push(format!("--{}", k));
-                    args.push(v.to_string());
+                    push_flag_if_absent(args, manifest_keys, &k.to_ascii_lowercase(), Some(v.to_string()), &mut skipped);
                 }
             }
             None => {
                 // 无等号：flag 型参数（如 disable-cuda-graph 或 --disable-cuda-graph）
                 let k = line.trim_start_matches("--");
                 if !k.is_empty() {
-                    args.push(format!("--{}", k));
+                    push_flag_if_absent(args, manifest_keys, &k.to_ascii_lowercase(), None, &mut skipped);
                 }
             }
         }
     }
+    skipped
 }
 
 /// 把设置页 vllm_args 中的通用子集映射为 SGLang `launch_server` 参数：
@@ -2718,21 +2779,29 @@ fn push_vllm_args(args: &mut Vec<String>, vllm_args: &VllmArgs, ctx_size: Option
 /// trust-remote-code → `--trust-remote-code`。其余 vLLM 专属字段（quantization / kv-cache /
 /// load-format / block-size / parser / max-num-* 等）合法值两边不同，不映射，
 /// 由模型清单 vllm_flags 承载完整 SGLang 配方（追加在最后，优先级最高）。
-fn push_sglang_args(args: &mut Vec<String>, vllm_args: &VllmArgs, ctx_size: Option<i32>) {
+/// `manifest_keys`：模型清单已声明的键，命中即跳过（同上，避免重复 flag）。
+fn push_sglang_args(
+    args: &mut Vec<String>,
+    vllm_args: &VllmArgs,
+    ctx_size: Option<i32>,
+    manifest_keys: &HashSet<String>,
+) -> Vec<String> {
+    let mut skipped: Vec<String> = Vec::new();
     if let Some(ctx) = ctx_size {
         if ctx > 0 {
-            args.extend(["--context-length".to_string(), ctx.to_string()]);
+            push_flag_if_absent(args, manifest_keys, "context-length", Some(ctx.to_string()), &mut skipped);
         }
     }
     if vllm_args.tensor_parallel_size > 1 {
-        args.extend(["--tp".to_string(), vllm_args.tensor_parallel_size.to_string()]);
+        push_flag_if_absent(args, manifest_keys, "tp", Some(vllm_args.tensor_parallel_size.to_string()), &mut skipped);
     }
     if vllm_args.gpu_memory_utilization > 0.0 {
-        args.extend(["--mem-fraction-static".to_string(), format!("{}", vllm_args.gpu_memory_utilization)]);
+        push_flag_if_absent(args, manifest_keys, "mem-fraction-static", Some(format!("{}", vllm_args.gpu_memory_utilization)), &mut skipped);
     }
     if vllm_args.trust_remote_code {
-        args.push("--trust-remote-code".to_string());
+        push_flag_if_absent(args, manifest_keys, "trust-remote-code", None, &mut skipped);
     }
+    skipped
 }
 
 /// 模型清单 flag 值的 argv 拆分：多值参数（如 `--cudagraph-capture-sizes 1 2 3 4 6 8 12`）
@@ -2847,8 +2916,10 @@ fn build_head_vllm_exec_args(
         "--port".to_string(),
         port.to_string(),
     ];
-    push_vllm_args(&mut args, vllm_args, ctx_size);
+    let manifest_keys = manifest_flag_keys(vllm_flags);
+    let skipped = push_vllm_args(&mut args, vllm_args, ctx_size, &manifest_keys);
     push_vllm_flags(&mut args, vllm_flags);
+    log_skipped_flags("vLLM", &skipped);
     let n_nodes = mn.nodes.len();
     args.extend([
         "--distributed-executor-backend".to_string(),
@@ -2890,8 +2961,10 @@ fn build_multi_node_worker_vllm_args(
         "--port".to_string(),
         port.to_string(),
     ];
-    push_vllm_args(&mut args, vllm_args, ctx_size);
+    let manifest_keys = manifest_flag_keys(vllm_flags);
+    let skipped = push_vllm_args(&mut args, vllm_args, ctx_size, &manifest_keys);
     push_vllm_flags(&mut args, vllm_flags);
+    log_skipped_flags("vLLM", &skipped);
     let n_nodes = mn.nodes.len();
     args.extend([
         "--distributed-executor-backend".to_string(),
@@ -2934,8 +3007,10 @@ fn build_head_sglang_exec_args(
         "--port".to_string(),
         port.to_string(),
     ];
-    push_sglang_args(&mut args, vllm_args, ctx_size);
+    let manifest_keys = manifest_flag_keys(vllm_flags);
+    let skipped = push_sglang_args(&mut args, vllm_args, ctx_size, &manifest_keys);
     push_vllm_flags(&mut args, vllm_flags);
+    log_skipped_flags("SGLang", &skipped);
     let n_nodes = mn.nodes.len();
     args.extend([
         "--nnodes".to_string(),
@@ -2973,8 +3048,10 @@ fn build_multi_node_worker_sglang_args(
         "--port".to_string(),
         port.to_string(),
     ];
-    push_sglang_args(&mut args, vllm_args, ctx_size);
+    let manifest_keys = manifest_flag_keys(vllm_flags);
+    let skipped = push_sglang_args(&mut args, vllm_args, ctx_size, &manifest_keys);
     push_vllm_flags(&mut args, vllm_flags);
+    log_skipped_flags("SGLang", &skipped);
     let n_nodes = mn.nodes.len();
     args.extend([
         "--nnodes".to_string(),
@@ -3117,9 +3194,12 @@ async fn start_multi_node(
     let engine_tag = if is_sglang { "sglang" } else { "vllm" };
     let engine_display = if is_sglang { "SGLang" } else { "vLLM" };
     let container_base = multi_container_base(engine_tag, model_id);
-    // 多机路径：backend 由下方 build_head/worker_vllm_exec_args 末尾强制追加 mp，
-    // 清除残留值避免 push_vllm_args 先推一个旧值再被 mp 覆盖（产生重复 flag）。
+    // 多机路径：backend 固定 mp、TP 固定等于节点数，两者都由下方 build_head/worker_*_args
+    // 末尾强制追加；先清掉设置页残留值，避免 push_vllm_args 先推一个旧值再被覆盖
+    // （产生重复 flag：vLLM 会打印 `Found duplicate keys --tensor-parallel-size`，
+    // 且两值不一致时以谁为准取决于解析顺序）。
     vllm_args.distributed_executor_backend.clear();
+    vllm_args.tensor_parallel_size = 0;
     let port: u16 = params.port.unwrap_or(8000);
     validate_multi_node(&mn, port)?;
     let n_nodes = mn.nodes.len();
@@ -3130,21 +3210,8 @@ async fn start_multi_node(
     };
     let key_ref = key.as_deref();
 
-    // 本地引擎日志落盘：<data_dir>/logs/adm_<engine>_<model_id>_rank_0.log
-    // 每行输出实时写文件（每行 flush），容器被清理后日志依然可查——
-    // 排查"启动即失败被 docker rm 删掉、原因无处可看"的关键。
-    let local_vllm_log = crate::common::config::data_dir()?
-        .join("logs")
-        .join(format!("adm_{}_{}_rank_0.log", engine_tag, model_id));
-    if let Some(parent) = local_vllm_log.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let log_writer = std::sync::Arc::new(std::sync::Mutex::new(
-        std::io::BufWriter::new(
-            std::fs::File::create(&local_vllm_log)
-                .map_err(|e| AppError::msg(format!("创建引擎日志文件失败（{}）: {}", local_vllm_log.display(), e)))?,
-        ),
-    ));
+    // 多机容器输出统一写入按日 JSONL 运行日志（source=docker，带 model_id/stream），
+    // 不再额外落一份 adm_<engine>_<model>_rank_0.log，避免日志分散。
 
     // 镜像由远程 model.json 的 engine_image / vllm_image 字段唯一指定（每模型独立配置），缺字段视为清单错误。
     let image = vllm_image
@@ -3235,11 +3302,7 @@ async fn start_multi_node(
         }
         // vllm_extra_mounts：附加模型目录（drafter 等）远端探活 + 解析挂载参数（空清单零开销）
         let node_extra_mounts = probe_remote_extra_mounts(node, key_ref, extra_mounts.as_deref().unwrap_or(&[])).await?;
-        let _ = app.emit("model-log", serde_json::json!({
-            "model_id": model_id,
-            "line": format!("[多机] 节点 {}（rank {}）环境正常：GPU={} Docker={} 镜像={}", node.ip, i, gpu, "OK", "OK"),
-            "source": "stdout",
-        }));
+        crate::common::utils::logger::model_log(app, model_id, "INFO", "MODEL", &format!("[多机] 节点 {}（rank {}）环境正常：GPU={} Docker={} 镜像={}", node.ip, i, gpu, "OK", "OK"), "stdout");
 
         // 启动：nohup docker run 后台运行，日志落盘 /tmp/adm_<engine>_<model>_rank_<i>.log
         // 自动从节点 IP 反查互连网卡名
@@ -3247,11 +3310,7 @@ async fn start_multi_node(
             &node.ip, &node.ssh_user, node.ssh_port, key_ref, &node.ip,
         ).await;
         if let Some(ref iface_name) = remote_iface {
-            let _ = app.emit("model-log", serde_json::json!({
-                "model_id": model_id,
-                "line": format!("[多机] 节点 {}（rank {}）互连网卡：{}", node.ip, i, iface_name),
-                "source": "stdout",
-            }));
+            crate::common::utils::logger::model_log(app, model_id, "INFO", "MODEL", &format!("[多机] 节点 {}（rank {}）互连网卡：{}", node.ip, i, iface_name), "stdout");
         }
         // 检测远端是否有 /dev/infiniband（DGX Spark 有 IB 网卡，EdgeXpert 等无）
         let (_, ib_out, _) = crate::common::ssh::ssh_run(
@@ -3261,11 +3320,7 @@ async fn start_multi_node(
         ).await.unwrap_or((false, String::new(), String::new()));
         let remote_has_ib = ib_out.contains("IB_YES");
         if remote_has_ib {
-            let _ = app.emit("model-log", serde_json::json!({
-                "model_id": model_id,
-                "line": format!("[多机] 节点 {}（rank {}）检测到 InfiniBand 设备", node.ip, i),
-                "source": "stdout",
-            }));
+            crate::common::utils::logger::model_log(app, model_id, "INFO", "MODEL", &format!("[多机] 节点 {}（rank {}）检测到 InfiniBand 设备", node.ip, i), "stdout");
         }
         // 远端 IB 接口名（NCCL_IB_HCA 用）：取 ib 口名，如 mlx5_0；拿不到则留空让 NCCL 自检
         let remote_ib_iface = if remote_has_ib {
@@ -3382,11 +3437,7 @@ async fn start_multi_node(
             crate::common::utils::logger::write_log("ERROR", "MODEL", &format!("[{}] 远端节点 {} 容器启动失败:\n{}", model_id, node.ip, detail));
             bail!("远端节点 {}（rank {}）容器启动失败，已回滚停止已启动节点：\n{}", node.ip, i, detail);
         }
-        let _ = app.emit("model-log", serde_json::json!({
-            "model_id": model_id,
-            "line": format!("[多机] 远端节点 {}（rank {}）容器已就绪", node.ip, i),
-            "source": "stdout",
-        }));
+        crate::common::utils::logger::model_log(app, model_id, "INFO", "MODEL", &format!("[多机] 远端节点 {}（rank {}）容器已就绪", node.ip, i), "stdout");
         // worker 容器内引擎可用性预检：缺失时 serve 进程秒退、head 阻塞等 rank join（前端只见超时）。
         // vLLM 查 vllm 命令；SGLang 查 sglang 包（find_spec，避免重导入）。失败即回滚。
         {
@@ -3453,11 +3504,7 @@ async fn start_multi_node(
     // 自动从本机节点 IP 反查互连网卡名
     let local_iface = detect_local_iface(&node0_ip);
     if let Some(ref iface_name) = local_iface {
-        let _ = app.emit("model-log", serde_json::json!({
-            "model_id": model_id,
-            "line": format!("[多机] 本机（rank 0）互连网卡：{}", iface_name),
-            "source": "stdout",
-        }));
+        crate::common::utils::logger::model_log(app, model_id, "INFO", "MODEL", &format!("[多机] 本机（rank 0）互连网卡：{}", iface_name), "stdout");
     }
     let local_has_ib = std::path::Path::new("/dev/infiniband").exists();
     // 本机 IB 接口名（NCCL_IB_HCA 用）
@@ -3478,11 +3525,7 @@ async fn start_multi_node(
     );
 
     dbg_log!("vllm multi-node head container args (rank0): {:?}", args0);
-    let _ = app.emit("model-log", serde_json::json!({
-        "model_id": model_id,
-        "line": format!("[多机] 本机（rank 0）启动保活容器 {}（sleep infinity）", container0),
-        "source": "stdout",
-    }));
+    crate::common::utils::logger::model_log(app, model_id, "INFO", "MODEL", &format!("[多机] 本机（rank 0）启动保活容器 {}（sleep infinity）", container0), "stdout");
 
     // ===== Phase 1: 启动 head 保活容器（detached -d）=====
     // 容器只跑 sleep infinity；后续两个 docker exec 步骤注入 Ray head + vllm serve。
@@ -3492,11 +3535,7 @@ async fn start_multi_node(
         .output() {
         if !o.status.success() {
             let stderr = String::from_utf8_lossy(&o.stderr);
-            let _ = app.emit("model-log", serde_json::json!({
-                "model_id": model_id,
-                "line": format!("[ERROR] head 容器启动失败: {}", stderr.trim()),
-                "source": "stderr",
-            }));
+            crate::common::utils::logger::model_log(app, model_id, "ERROR", "MODEL", &format!("[ERROR] head 容器启动失败: {}", stderr.trim()), "stderr");
             // 回滚：移除残留 head 容器 + 远端 worker 容器
             let _ = crate::common::utils::platform::docker_cmd()
                 .args(["rm", "-f", &container0])
@@ -3541,22 +3580,14 @@ async fn start_multi_node(
             .ok()
             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
             .unwrap_or_default();
-        let _ = app.emit("model-log", serde_json::json!({
-            "model_id": model_id,
-            "line": format!("[ERROR] head 容器 30s 内未进入 Up：{}", ps_out.trim()),
-            "source": "stderr",
-        }));
+        crate::common::utils::logger::model_log(app, model_id, "ERROR", "MODEL", &format!("[ERROR] head 容器 30s 内未进入 Up：{}", ps_out.trim()), "stderr");
         let _ = crate::common::utils::platform::docker_cmd()
             .args(["rm", "-f", &container0])
             .output();
         stop_remote_containers(app, &mn, key_ref, &container_base, 1).await;
         return Err(AppError::msg("head 容器 30s 内未进入 Up 状态".to_string()));
     }
-    let _ = app.emit("model-log", serde_json::json!({
-        "model_id": model_id,
-        "line": format!("[多机] 本机（rank 0）容器已就绪"),
-        "source": "stdout",
-    }));
+    crate::common::utils::logger::model_log(app, model_id, "INFO", "MODEL", "[多机] 本机（rank 0）容器已就绪", "stdout");
 
     // ===== Phase 2.5: head 容器内引擎可用性预检 =====
     // 镜像缺引擎时 Phase 4 的命令只会留下 `command not found` 然后 head 阻塞等 rank join——
@@ -3596,11 +3627,7 @@ async fn start_multi_node(
                     .ok()
                     .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
                     .unwrap_or_default();
-                let _ = app.emit("model-log", serde_json::json!({
-                    "model_id": model_id,
-                    "line": format!("[ERROR] 镜像 {} 容器内找不到 {}{}（{}）", image, missing_token, hint, if diag.is_empty() { format!("容器内无 {} 相关文件", missing_token) } else { diag }),
-                    "source": "stderr",
-                }));
+                crate::common::utils::logger::model_log(app, model_id, "ERROR", "MODEL", &format!("[ERROR] 镜像 {} 容器内找不到 {}{}（{}）", image, missing_token, hint, if diag.is_empty() { format!("容器内无 {} 相关文件", missing_token) } else { diag }), "stderr");
                 let _ = crate::common::utils::platform::docker_cmd()
                     .args(["rm", "-f", &container0])
                     .output();
@@ -3618,11 +3645,7 @@ async fn start_multi_node(
     // `--distributed-executor-backend mp`（build 函数末尾强推，覆盖用户 vllm_flags 里可能自带的 ray）。
     // 两种引擎都先起 worker（docker exec -d 后台，只派发不等待），head 随后前台启动并等所有 rank join。
     let worker_serve_label = if is_sglang { "sglang.launch_server" } else { "vllm serve --headless" };
-    let _ = app.emit("model-log", serde_json::json!({
-        "model_id": model_id,
-        "line": format!("[多机] 派发远端 worker 的 {}（rank 1..{}）", worker_serve_label, n_nodes - 1),
-        "source": "stdout",
-    }));
+    crate::common::utils::logger::model_log(app, model_id, "INFO", "MODEL", &format!("[多机] 派发远端 worker 的 {}（rank 1..{}）", worker_serve_label, n_nodes - 1), "stdout");
     for (i, container, use_sudo, _log_path) in &worker_runtime {
         let node = &mn.nodes[*i];
         let worker_vllm_args = if is_sglang {
@@ -3642,11 +3665,7 @@ async fn start_multi_node(
             std::time::Duration::from_secs(15),
         ).await {
             Ok((true, _, _)) => {
-                let _ = app.emit("model-log", serde_json::json!({
-                    "model_id": model_id,
-                    "line": format!("[多机] 远端节点 {}（rank {}）{} 已派发", node.ip, *i, worker_serve_label),
-                    "source": "stdout",
-                }));
+                crate::common::utils::logger::model_log(app, model_id, "INFO", "MODEL", &format!("[多机] 远端节点 {}（rank {}）{} 已派发", node.ip, *i, worker_serve_label), "stdout");
             }
             Ok((false, _, err)) => {
                 crate::common::utils::logger::write_log(
@@ -3686,11 +3705,7 @@ async fn start_multi_node(
     // 这样 vllm 启动即失败（参数解析/镜像不兼容等）时，失败原因在 docker logs 里也有，
     // 不会再出现"全部日志就这些然后容器被清理"、原因不可见的情况。
     let vllm_inner = format!("{} 2>&1 | tee /proc/1/fd/1", vllm_inner_cmd);
-    let _ = app.emit("model-log", serde_json::json!({
-        "model_id": model_id,
-        "line": format!("[多机] 本机（rank 0）启动 {}（docker exec -i）", if is_sglang { "sglang.launch_server（多机模式）" } else { "vllm serve（mp 多机模式）" }),
-        "source": "stdout",
-    }));
+    crate::common::utils::logger::model_log(app, model_id, "INFO", "MODEL", &format!("[多机] 本机（rank 0）启动 {}（docker exec -i）", if is_sglang { "sglang.launch_server（多机模式）" } else { "vllm serve（mp 多机模式）" }), "stdout");
     let mut child = {
         let mut cmd = crate::common::utils::platform::docker_cmd();
         cmd.arg("exec")
@@ -3707,9 +3722,7 @@ async fn start_multi_node(
             Ok(c) => c,
             Err(e) => {
                 let msg = format!("启动引擎进程失败: {}", e);
-                let _ = app.emit("model-log", serde_json::json!({
-                    "model_id": model_id, "line": format!("[ERROR] {}", msg), "source": "stderr",
-                }));
+                crate::common::utils::logger::model_log(app, model_id, "ERROR", "MODEL", &format!("[ERROR] {}", msg), "stderr");
                 let _ = crate::common::utils::platform::docker_cmd()
                     .args(["rm", "-f", &container0]).output();
                 stop_remote_containers(app, &mn, key_ref, &container_base, 1).await;
@@ -3752,36 +3765,22 @@ async fn start_multi_node(
     let container_clone0 = container0.clone();
     let mn_clone = mn.clone();
     let key_clone = key.clone();
-    let log_writer_stdout = std::sync::Arc::clone(&log_writer);
-    let log_writer_stderr = std::sync::Arc::clone(&log_writer);
     let container_base_clone = container_base.clone();
 
-    // 提示用户本地日志路径（便于事后排查）
-    let _ = app.emit("model-log", serde_json::json!({
-        "model_id": model_id,
-        "line": format!("[多机] {} 日志实时落盘：{}", engine_display, local_vllm_log.display()),
-        "source": "stdout",
-    }));
+    // 提示日志统一入口
+    crate::common::utils::logger::model_log(app, model_id, "INFO", "MODEL", &format!("[多机] {} 容器日志统一写入按日运行日志（设置 → 运行日志 / adm logs）", engine_display), "stdout");
 
     std::thread::spawn(move || {
-        use std::io::{BufRead, BufReader, Write};
+        use std::io::{BufRead, BufReader};
 
         let stdout_handle = if let Some(stdout) = child.stdout.take() {
             let app_c = app_clone.clone();
             let mid = model_id_clone.clone();
-            let lw = std::sync::Arc::clone(&log_writer_stdout);
             Some(std::thread::spawn(move || {
                 let reader = BufReader::new(stdout);
                 let mut warmup_started = false;
                 for line in reader.lines().map_while(Result::ok) {
-                    crate::common::utils::logger::write_log("INFO", engine_tag, &line);
-                    if let Ok(mut w) = lw.lock() {
-                        let _ = writeln!(w, "{}", line);
-                        let _ = w.flush();
-                    }
-                    app_c.emit("model-log", serde_json::json!({
-                        "model_id": &mid, "line": line.clone(), "source": "stdout",
-                    })).ok();
+                    crate::common::utils::logger::model_log(&app_c, &mid, "INFO", engine_tag, &line, "stdout");
                     let ready = if is_sglang {
                         line.contains("The server is fired up and ready to roll!")
                     } else {
@@ -3813,18 +3812,10 @@ async fn start_multi_node(
         let stderr_handle = if let Some(stderr) = child.stderr.take() {
             let app_c = app_clone2.clone();
             let mid = model_id_clone2.clone();
-            let lw = std::sync::Arc::clone(&log_writer_stderr);
             Some(std::thread::spawn(move || {
                 let reader = BufReader::new(stderr);
                 for line in reader.lines().map_while(Result::ok) {
-                    crate::common::utils::logger::write_log("WARN", engine_tag, &line);
-                    if let Ok(mut w) = lw.lock() {
-                        let _ = writeln!(w, "{}", line);
-                        let _ = w.flush();
-                    }
-                    app_c.emit("model-log", serde_json::json!({
-                        "model_id": &mid, "line": line, "source": "stderr",
-                    })).ok();
+                    crate::common::utils::logger::model_log(&app_c, &mid, "WARN", engine_tag, &line, "stderr");
                 }
             }))
         } else {
@@ -3835,27 +3826,14 @@ async fn start_multi_node(
         if let Some(h) = stderr_handle { let _ = h.join(); }
         let _ = child.wait();
 
-        // vllm 已退出（可能是启动即失败）：删除容器前抓取 docker logs 尾部，
-        // 把 vllm 侧真实报错转发到前端（vllm 输出已 tee 到容器 stdout），
-        // 避免"容器被清理 + 失败原因无处可查"。
-        if let Ok(o) = crate::common::utils::platform::docker_cmd()
-            .args(["logs", "--tail", "60", &container_clone0])
-            .output()
-        {
-            let tail = String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .chain(String::from_utf8_lossy(&o.stderr).lines())
-                .collect::<Vec<_>>()
-                .join("\n");
-            if !tail.trim().is_empty() {
-                crate::common::utils::logger::write_log("ERROR", engine_tag, &tail);
-                app_clone2.emit("model-log", serde_json::json!({
-                    "model_id": &model_id_clone2,
-                    "line": format!("[{} exited] 容器日志尾部（清理前抓取）:\n{}", engine_tag, tail),
-                    "source": "stderr",
-                })).ok();
-            }
-        }
+        // 引擎已退出（启动即失败 / OOM / 段错）：删容器前抓退出码 / OOMKilled / 日志尾部并落盘，
+        // 否则「启动成功后服务凭空消失」时既查不到容器也看不到原因。用户主动停止时不报异常。
+        let stopped_payload = collect_exit_and_notify(
+            &app_clone2,
+            &model_id_clone2,
+            engine_tag,
+            &container_clone0,
+        );
 
         // 容器退出：清理本机容器与状态，并尽力停止远端节点
         let _ = crate::common::utils::platform::docker_cmd()
@@ -3872,12 +3850,7 @@ async fn start_multi_node(
                 std::time::Duration::from_secs(3),
             );
         }
-        app_clone2.emit("model-log", serde_json::json!({
-            "model_id": &model_id_clone2,
-            "line": "[多机] 节点 0 容器已退出，已尝试停止远端节点容器",
-            "source": "stdout",
-        })).ok();
-
+        crate::common::utils::logger::model_log(&app_clone2, &model_id_clone2, "INFO", "MODEL", "[多机] 节点 0 容器已退出，已尝试停止远端节点容器", "stdout");
         {
             let state = app_clone2.st();
             *state.running_process.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -3887,7 +3860,7 @@ async fn start_multi_node(
             *state.running_engine.lock().unwrap_or_else(|e| e.into_inner()) = None;
             state.set_model_running(false);
         }
-        app_clone2.emit("model-stopped", serde_json::json!({ "model_id": &model_id_clone2 })).ok();
+        app_clone2.emit("model-stopped", stopped_payload).ok();
     });
 
     // ===== 远端运行期监控：容器异常退出时转发日志告警（不自动级联停止）=====
@@ -3962,6 +3935,55 @@ async fn start_multi_node(
     }
 
     Ok(())
+}
+
+/// 引擎容器退出收尾（删容器之前调用）：抓退出码 / OOMKilled / 日志尾部并落盘，
+/// 异常退出时写 ERROR 日志 + `model-log`，返回带 `reason` 的 `model-stopped` payload。
+/// 用户主动停止（`stop_model` / 退出清理置位）视为预期退出，不带 reason。
+fn collect_exit_and_notify(
+    app: &Arc<Ctx>,
+    model_id: &str,
+    engine: &str,
+    container: &str,
+) -> serde_json::Value {
+    if app.st().take_stop_expected(model_id) {
+        return serde_json::json!({ "model_id": model_id });
+    }
+    let exit = crate::common::utils::container_exit::diagnose(app, model_id, engine, container);
+    crate::common::utils::logger::write_log(
+        "ERROR",
+        engine,
+        &format!(
+            "[{}] 引擎异常退出: {}（诊断报告: {}）",
+            model_id,
+            exit.summary,
+            exit.report_path.as_deref().unwrap_or("-")
+        ),
+    );
+    app.emit("model-log", serde_json::json!({
+        "model_id": model_id,
+        "line": format!(
+            "[ERROR] 引擎已退出: {}{}{}",
+            exit.summary,
+            exit.report_path
+                .as_deref()
+                .map(|p| format!("\n诊断报告: {}", p))
+                .unwrap_or_default(),
+            if exit.logs_tail.trim().is_empty() {
+                String::new()
+            } else {
+                format!("\n容器日志尾部:\n{}", exit.logs_tail)
+            }
+        ),
+        "source": "stderr",
+    })).ok();
+    serde_json::json!({
+        "model_id": model_id,
+        "reason": exit.summary,
+        "exit_code": exit.exit_code,
+        "oom_killed": exit.oom_killed,
+        "report": exit.report_path,
+    })
 }
 
 /// vLLM Docker 启动（Ubuntu / DGX Spark 等机型）。
@@ -4307,6 +4329,10 @@ async fn start_comfyui_docker(
             }
         }
 
+        // 引擎已退出：删容器前抓退出码 / OOMKilled / 日志尾部（用户主动停止时不报异常）
+        let stopped_payload =
+            collect_exit_and_notify(&app_clone2, &model_id_clone2, "ComfyUI", &container_name);
+
         // 容器退出：清理容器与状态
         let _ = crate::common::utils::platform::docker_cmd()
             .args(["rm", "-f", &container_name])
@@ -4322,9 +4348,7 @@ async fn start_comfyui_docker(
             state.set_model_running(false);
         }
 
-        app_clone2
-            .emit("model-stopped", serde_json::json!({ "model_id": &model_id_clone2 }))
-            .ok();
+        app_clone2.emit("model-stopped", stopped_payload).ok();
     });
 
     Ok(())
@@ -4408,9 +4432,7 @@ async fn start_vllm_docker(
                     "镜像 {} 内找不到 vllm 命令{}（镜像内容可能不完整或被镜像加速器替换）：请执行 `docker rmi {}` 后在模型列表重新下载模型触发重新拉取",
                     image, hint, image
                 );
-                app.emit("model-log", serde_json::json!({
-                    "model_id": model_id, "line": format!("[ERROR] {}", msg), "source": "stderr",
-                })).ok();
+                crate::common::utils::logger::model_log(app, model_id, "ERROR", "DOCKER", &format!("[ERROR] {}", msg), "stderr");
                 bail!("{}", msg);
             }
         }
@@ -4514,11 +4536,7 @@ async fn start_vllm_docker(
         args.push("serve".to_string());
         args.push(mount_dst);
     } else {
-        app.emit("model-log", serde_json::json!({
-            "model_id": model_id,
-            "line": format!("使用模型清单 engine_command 作为容器启动命令: {}", engine_command.join(" ")),
-            "source": "stdout",
-        })).ok();
+        crate::common::utils::logger::model_log(app, model_id, "INFO", "MODEL", &format!("使用模型清单 engine_command 作为容器启动命令: {}", engine_command.join(" ")), "stdout");
         args.extend(engine_command.iter().cloned());
         args.push(mount_dst);
     }
@@ -4530,13 +4548,13 @@ async fn start_vllm_docker(
     // 设置页 vLLM 详细参数（仅非空/非默认值才追加）——自定义启动入口（engine_command）
     // 为非 LLM 服务（如 SGLang 扩散 `sglang serve`）时该子集不适用，完整参数由 vllm_flags 承载
     if engine_command.is_empty() {
-        push_vllm_args(&mut args, &vllm_args, params.ctx_size);
+        let manifest_keys = manifest_flag_keys(&vllm_flags);
+        let skipped = push_vllm_args(&mut args, &vllm_args, params.ctx_size, &manifest_keys);
+        if !skipped.is_empty() {
+            crate::common::utils::logger::model_log(app, model_id, "INFO", "MODEL", &format!("设置页 vLLM 参数与模型清单 vllm_flags 重名，按清单取值（跳过重复 flag）：{}", skipped.join(" ")), "stdout");
+        }
     } else {
-        app.emit("model-log", serde_json::json!({
-            "model_id": model_id,
-            "line": "已跳过设置页 vLLM 参数子集（模型使用 engine_command 自定义启动入口，参数全部由模型清单 vllm_flags 承载）",
-            "source": "stdout",
-        })).ok();
+        crate::common::utils::logger::model_log(app, model_id, "INFO", "MODEL", "已跳过设置页 vLLM 参数子集（模型使用 engine_command 自定义启动入口，参数全部由模型清单 vllm_flags 承载）", "stdout");
     }
 
     // ===== 模型配置 vLLM 参数（vllm_flags）=====
@@ -4578,15 +4596,7 @@ async fn start_vllm_docker(
 
     dbg_log!("vllm docker args: {:?}", args);
 
-    app.emit(
-        "model-log",
-        serde_json::json!({
-            "model_id": model_id,
-            "line": format!("[DEBUG] full command: docker {:?}", args),
-            "source": "stdout",
-        }),
-    )
-    .ok();
+    crate::common::utils::logger::model_log(app, model_id, "INFO", "MODEL", &format!("[DEBUG] full command: docker {:?}", args), "stdout");
 
     #[cfg(target_os = "windows")]
     let mut child = crate::common::utils::platform::docker_cmd()
@@ -4596,9 +4606,7 @@ async fn start_vllm_docker(
         .spawn()
         .map_err(|e| {
             let msg = format!("启动推理引擎容器失败: {}", e);
-            app.emit("model-log", serde_json::json!({
-                "model_id": model_id, "line": format!("[ERROR] {}", msg), "source": "stderr",
-            })).ok();
+            crate::common::utils::logger::model_log(app, model_id, "ERROR", "MODEL", &format!("[ERROR] {}", msg), "stderr");
             msg
         })?;
 
@@ -4608,9 +4616,7 @@ async fn start_vllm_docker(
     )
     .map_err(|e| {
         let msg = format!("启动推理引擎容器失败: {}", e);
-        app.emit("model-log", serde_json::json!({
-            "model_id": model_id, "line": format!("[ERROR] {}", msg), "source": "stderr",
-        })).ok();
+        crate::common::utils::logger::model_log(app, model_id, "ERROR", "MODEL", &format!("[ERROR] {}", msg), "stderr");
         msg
     })?;
 
@@ -4666,12 +4672,7 @@ async fn start_vllm_docker(
                 let reader = BufReader::new(stdout);
                 let mut warmup_started = false;
                 for line in reader.lines().map_while(Result::ok) {
-                    crate::common::utils::logger::write_log("INFO", "vLLM", &line);
-                    app_c
-                        .emit("model-log", serde_json::json!({
-                            "model_id": &mid, "line": line.clone(), "source": "stdout",
-                        }))
-                        .ok();
+                    crate::common::utils::logger::model_log(&app_c, &mid, "INFO", "vLLM", &line, "stdout");
                     // 推理引擎就绪信号（vLLM 内置标志 + 模型清单 engine_ready_patterns）
                     if ready_patterns.iter().any(|p| line.contains(p.as_str())) {
                         app_c
@@ -4698,12 +4699,7 @@ async fn start_vllm_docker(
             Some(std::thread::spawn(move || {
                 let reader = BufReader::new(stderr);
                 for line in reader.lines().map_while(Result::ok) {
-                    crate::common::utils::logger::write_log("WARN", "vLLM", &line);
-                    app_c
-                        .emit("model-log", serde_json::json!({
-                            "model_id": &mid, "line": line, "source": "stderr",
-                        }))
-                        .ok();
+                    crate::common::utils::logger::model_log(&app_c, &mid, "WARN", "vLLM", &line, "stderr");
                 }
             }))
         } else {
@@ -4716,20 +4712,16 @@ async fn start_vllm_docker(
         let exit_status = child.wait();
         match &exit_status {
             Ok(status) => {
-                app_clone2.emit("model-log", serde_json::json!({
-                    "model_id": &model_id_clone2,
-                    "line": format!("[DEBUG] 推理引擎容器退出 with status: {}", status),
-                    "source": "stdout",
-                })).ok();
+                crate::common::utils::logger::model_log(&app_clone2, &model_id_clone2, "INFO", "MODEL", &format!("[DEBUG] 推理引擎容器退出 with status: {}", status), "stdout");
             }
             Err(e) => {
-                app_clone2.emit("model-log", serde_json::json!({
-                    "model_id": &model_id_clone2,
-                    "line": format!("[ERROR] 推理引擎容器等待失败: {}", e),
-                    "source": "stderr",
-                })).ok();
+                crate::common::utils::logger::model_log(&app_clone2, &model_id_clone2, "ERROR", "MODEL", &format!("[ERROR] 推理引擎容器等待失败: {}", e), "stderr");
             }
         }
+
+        // 引擎已退出：删容器前抓退出码 / OOMKilled / 日志尾部（用户主动停止时不报异常）
+        let stopped_payload =
+            collect_exit_and_notify(&app_clone2, &model_id_clone2, "vLLM", &container_name);
 
         // 容器退出：清理容器与状态
         let _ = crate::common::utils::platform::docker_cmd()
@@ -4746,9 +4738,7 @@ async fn start_vllm_docker(
             state.set_model_running(false);
         }
 
-        app_clone2
-            .emit("model-stopped", serde_json::json!({ "model_id": &model_id_clone2 }))
-            .ok();
+        app_clone2.emit("model-stopped", stopped_payload).ok();
     });
 
     Ok(())
@@ -4827,9 +4817,7 @@ async fn start_sglang_docker(
                     "镜像 {} 内找不到 sglang 包{}（镜像内容可能不完整或被镜像加速器替换）：请执行 `docker rmi {}` 后在模型列表重新下载模型触发重新拉取",
                     image, hint, image
                 );
-                app.emit("model-log", serde_json::json!({
-                    "model_id": model_id, "line": format!("[ERROR] {}", msg), "source": "stderr",
-                })).ok();
+                crate::common::utils::logger::model_log(app, model_id, "ERROR", "DOCKER", &format!("[ERROR] {}", msg), "stderr");
                 bail!("{}", msg);
             }
         }
@@ -4922,11 +4910,7 @@ async fn start_sglang_docker(
         args.push("-m".to_string());
         args.push("sglang.launch_server".to_string());
     } else {
-        app.emit("model-log", serde_json::json!({
-            "model_id": model_id,
-            "line": format!("使用模型清单 engine_command 作为容器启动命令: {}", engine_command.join(" ")),
-            "source": "stdout",
-        })).ok();
+        crate::common::utils::logger::model_log(app, model_id, "INFO", "MODEL", &format!("使用模型清单 engine_command 作为容器启动命令: {}", engine_command.join(" ")), "stdout");
         args.extend(engine_command.iter().cloned());
     }
     args.push("--model-path".to_string());
@@ -4940,13 +4924,13 @@ async fn start_sglang_docker(
     // 仅在默认 LLM 启动入口生效；自定义 engine_command（如扩散服务 `sglang serve`）下这些
     // LLM 专属参数会被拒绝，整体跳过，完整参数由模型清单 vllm_flags 承载
     if engine_command.is_empty() {
-        push_sglang_args(&mut args, &sglang_args, params.ctx_size);
+        let manifest_keys = manifest_flag_keys(&engine_flags);
+        let skipped = push_sglang_args(&mut args, &sglang_args, params.ctx_size, &manifest_keys);
+        if !skipped.is_empty() {
+            crate::common::utils::logger::model_log(app, model_id, "INFO", "MODEL", &format!("设置页 SGLang 参数与模型清单 vllm_flags 重名，按清单取值（跳过重复 flag）：{}", skipped.join(" ")), "stdout");
+        }
     } else {
-        app.emit("model-log", serde_json::json!({
-            "model_id": model_id,
-            "line": "已跳过设置页 SGLang 参数子集（模型使用 engine_command 自定义启动入口）",
-            "source": "stdout",
-        })).ok();
+        crate::common::utils::logger::model_log(app, model_id, "INFO", "MODEL", "已跳过设置页 SGLang 参数子集（模型使用 engine_command 自定义启动入口）", "stdout");
     }
 
     // 模型清单 vllm_flags（SGLang 配方，如 --tp / --context-length / --json-model-override-args /
@@ -5005,9 +4989,7 @@ async fn start_sglang_docker(
         .spawn()
         .map_err(|e| {
             let msg = format!("启动推理引擎容器失败: {}", e);
-            app.emit("model-log", serde_json::json!({
-                "model_id": model_id, "line": format!("[ERROR] {}", msg), "source": "stderr",
-            })).ok();
+            crate::common::utils::logger::model_log(app, model_id, "ERROR", "MODEL", &format!("[ERROR] {}", msg), "stderr");
             msg
         })?;
 
@@ -5017,9 +4999,7 @@ async fn start_sglang_docker(
     )
     .map_err(|e| {
         let msg = format!("启动推理引擎容器失败: {}", e);
-        app.emit("model-log", serde_json::json!({
-            "model_id": model_id, "line": format!("[ERROR] {}", msg), "source": "stderr",
-        })).ok();
+        crate::common::utils::logger::model_log(app, model_id, "ERROR", "MODEL", &format!("[ERROR] {}", msg), "stderr");
         msg
     })?;
 
@@ -5075,12 +5055,7 @@ async fn start_sglang_docker(
                 let reader = BufReader::new(stdout);
                 let mut warmup_started = false;
                 for line in reader.lines().map_while(Result::ok) {
-                    crate::common::utils::logger::write_log("INFO", "SGLang", &line);
-                    app_c
-                        .emit("model-log", serde_json::json!({
-                            "model_id": &mid, "line": line.clone(), "source": "stdout",
-                        }))
-                        .ok();
+                    crate::common::utils::logger::model_log(&app_c, &mid, "INFO", "SGLang", &line, "stdout");
                     // 就绪信号：SGLang LLM 官方标志（uvicorn 启动行早于完全就绪，不作为就绪条件），
                     // 以及模型清单 engine_ready_patterns 追加的自定义标志
                     if ready_patterns.iter().any(|p| line.contains(p.as_str())) {
@@ -5108,12 +5083,7 @@ async fn start_sglang_docker(
             Some(std::thread::spawn(move || {
                 let reader = BufReader::new(stderr);
                 for line in reader.lines().map_while(Result::ok) {
-                    crate::common::utils::logger::write_log("WARN", "SGLang", &line);
-                    app_c
-                        .emit("model-log", serde_json::json!({
-                            "model_id": &mid, "line": line, "source": "stderr",
-                        }))
-                        .ok();
+                    crate::common::utils::logger::model_log(&app_c, &mid, "WARN", "SGLang", &line, "stderr");
                 }
             }))
         } else {
@@ -5126,20 +5096,16 @@ async fn start_sglang_docker(
         let exit_status = child.wait();
         match &exit_status {
             Ok(status) => {
-                app_clone2.emit("model-log", serde_json::json!({
-                    "model_id": &model_id_clone2,
-                    "line": format!("[DEBUG] 推理引擎容器退出 with status: {}", status),
-                    "source": "stdout",
-                })).ok();
+                crate::common::utils::logger::model_log(&app_clone2, &model_id_clone2, "INFO", "MODEL", &format!("[DEBUG] 推理引擎容器退出 with status: {}", status), "stdout");
             }
             Err(e) => {
-                app_clone2.emit("model-log", serde_json::json!({
-                    "model_id": &model_id_clone2,
-                    "line": format!("[ERROR] 推理引擎容器等待失败: {}", e),
-                    "source": "stderr",
-                })).ok();
+                crate::common::utils::logger::model_log(&app_clone2, &model_id_clone2, "ERROR", "MODEL", &format!("[ERROR] 推理引擎容器等待失败: {}", e), "stderr");
             }
         }
+
+        // 引擎已退出：删容器前抓退出码 / OOMKilled / 日志尾部（用户主动停止时不报异常）
+        let stopped_payload =
+            collect_exit_and_notify(&app_clone2, &model_id_clone2, "SGLang", &container_name);
 
         // 容器退出：清理容器与状态
         let _ = crate::common::utils::platform::docker_cmd()
@@ -5156,9 +5122,7 @@ async fn start_sglang_docker(
             state.set_model_running(false);
         }
 
-        app_clone2
-            .emit("model-stopped", serde_json::json!({ "model_id": &model_id_clone2 }))
-            .ok();
+        app_clone2.emit("model-stopped", stopped_payload).ok();
     });
 
     Ok(())
@@ -5284,17 +5248,21 @@ pub async fn stop_model(app: Arc<Ctx>, state: Arc<Ctx>) -> Result<(), AppError> 
         let pid_lock = state.running_process.lock().map_err(|e| e.to_string())?;
         pid_lock.ok_or("没有正在运行的模型")?
     };
+    // 「主动停止」标记：引擎退出线程据此区分预期退出与异常退出（异常时保留退出码/OOMKilled）
+    // 标记由退出监控线程消费，不随本函数返回立即清除（避免监控线程晚调度时误报异常退出）
+    let model_id = state
+        .running_model_id
+        .lock()
+        .map_err(|e| e.to_string())?
+        .clone()
+        .unwrap_or_default();
+    state.begin_stop(&model_id);
+    let stop_guard = crate::app_state::StopGuard::new(state.st(), model_id.clone());
     // vLLM Docker 模式：先优雅停止容器，再兜底杀进程
     let container = state.running_container.lock().map_err(|e| e.to_string())?.clone();
     if let Some(container_name) = container {
         // 多机模式（容器名 adm-vllm-<model>-rank-0）：先 SSH 停止所有远端节点容器
         if container_name.ends_with("-rank-0") {
-            let model_id = state
-                .running_model_id
-                .lock()
-                .map_err(|e| e.to_string())?
-                .clone()
-                .unwrap_or_default();
             if !model_id.is_empty() {
                 let (mn, _) = load_multi_node_config(&app);
                 let key: Option<String> = if mn.ssh_key_path.trim().is_empty() {
@@ -5366,6 +5334,9 @@ pub async fn stop_model(app: Arc<Ctx>, state: Arc<Ctx>) -> Result<(), AppError> 
         *engine_lock = None;
     }
     state.set_model_running(false);
+
+    // 正常停止完成：保留预期停止标记，交给退出监控线程消费（take_stop_expected）
+    stop_guard.disarm();
 
     Ok(())
 }
@@ -5461,5 +5432,72 @@ pub async fn cancel_download(app: Arc<Ctx>, model_id: String) -> Result<(), AppE
             Ok(())
         }
         None => Err(AppError::msg("没有正在进行的下载")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn keys_of(flags: &[&str]) -> HashSet<String> {
+        manifest_flag_keys(&Some(flags.iter().map(|s| s.to_string()).collect()))
+    }
+
+    /// 清单已声明的键不再由设置页重复注入：`--block-size` 只出现一次
+    /// （DeepSeek-V4-Flash 启动日志里的 `Found duplicate keys --block-size`）
+    #[test]
+    fn settings_flags_skip_manifest_duplicates() {
+        let manifest = keys_of(&[
+            "--block-size 256",
+            "--trust-remote-code",
+            "--speculative-config {\"method\":\"dspark\"}",
+        ]);
+        assert!(manifest.contains("block-size"));
+        assert!(manifest.contains("trust-remote-code"));
+        assert!(manifest.contains("speculative-config"));
+
+        let vllm_args = VllmArgs {
+            block_size: 256,
+            trust_remote_code: true,
+            ..Default::default()
+        };
+        let mut args: Vec<String> = Vec::new();
+        let skipped = push_vllm_args(&mut args, &vllm_args, None, &manifest);
+        assert!(args.is_empty(), "不应再注入重复 flag: {:?}", args);
+        assert_eq!(skipped, vec!["--trust-remote-code".to_string(), "--block-size".to_string()]);
+    }
+
+    /// 清单未声明的键仍按设置页注入
+    #[test]
+    fn settings_flags_kept_when_manifest_lacks_key() {
+        let vllm_args = VllmArgs {
+            block_size: 128,
+            gpu_memory_utilization: 0.8,
+            ..Default::default()
+        };
+        let mut args: Vec<String> = Vec::new();
+        let skipped = push_vllm_args(&mut args, &vllm_args, Some(4096), &HashSet::new());
+        assert!(skipped.is_empty());
+        let expected: Vec<String> = ["--max-model-len", "4096", "--gpu-memory-utilization", "0.8", "--block-size", "128"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(args, expected);
+    }
+
+    /// SGLang 子集同样去重（清单 `--tp` 存在时设置页不再重复推 `--tp`）
+    #[test]
+    fn sglang_flags_skip_manifest_duplicates() {
+        let manifest = keys_of(&["--tp 2", "--mem-fraction-static 0.8"]);
+        let vllm_args = VllmArgs {
+            tensor_parallel_size: 2,
+            gpu_memory_utilization: 0.8,
+            trust_remote_code: true,
+            ..Default::default()
+        };
+        let mut args: Vec<String> = Vec::new();
+        let skipped = push_sglang_args(&mut args, &vllm_args, None, &manifest);
+        assert_eq!(args, vec!["--trust-remote-code".to_string()]);
+        assert_eq!(skipped, vec!["--tp".to_string(), "--mem-fraction-static".to_string()]);
     }
 }

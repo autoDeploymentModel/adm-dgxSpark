@@ -3,13 +3,14 @@
 //! 每个命令一个 `XxxArgs`（camelCase，缺字段走 Default），错误统一映射为
 //! `{ok:false, code, error}` + 对应 HTTP 状态码。
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use adm_core::common::types::{LaunchParams, Settings};
 use adm_core::pages::{comfyui, dgx_deploy, hardware, index, model_list, settings};
 use adm_core::AppError;
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::{ConnectInfo, Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -104,6 +105,8 @@ struct SaveSettingsArgs {
 #[serde(rename_all = "camelCase", default)]
 struct ReadLogArgs {
     date: Option<String>,
+    /// text（默认，设置页展示）| jsonl（原始逐行 JSON，导出/AI 分析）
+    format: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -192,11 +195,82 @@ struct StartTestUiArgs {
 
 // ===== 分发 =====
 
+/// 需要留痕的写操作 / 长任务（只读命令不写日志，避免刷屏与日志自反馈）
+const LOGGED_ACTIONS: &[&str] = &[
+    "download_model",
+    "start_model",
+    "stop_model",
+    "delete_local_model",
+    "cancel_download",
+    "save_settings",
+    "clear_all_logs",
+    "fix_docker_permission",
+    "save_docker_mirror_config",
+    "save_docker_proxy_config",
+    "multi_node_probe",
+    "ensure_ssh_key",
+    "push_image_to_remote",
+    "sync_model_to_remote",
+    "dgx_deploy_run",
+    "pull_comfyui_image",
+    "start_test_ui",
+    "stop_test_ui",
+];
+
+fn should_log_rpc(cmd: &str, status: u16) -> bool {
+    // 日志读取类命令绝不记录：否则日志页轮询会自己写日志，形成自反馈
+    if matches!(cmd, "read_log" | "list_log_dates" | "write_app_log") {
+        return false;
+    }
+    LOGGED_ACTIONS.contains(&cmd) || status >= 400
+}
+
+fn log_rpc(srv: &AppSrv, cmd: &str, resp: &Response, started: std::time::Instant, ip: &str) {
+    let status = resp.status().as_u16();
+    if !should_log_rpc(cmd, status) {
+        return;
+    }
+    let ms = started.elapsed().as_millis() as u64;
+    let level = if status >= 500 {
+        "ERROR"
+    } else if status >= 400 {
+        "WARN"
+    } else {
+        "INFO"
+    };
+    let model_id = srv.ctx.running_model_id.lock().ok().and_then(|g| g.clone());
+    let port = srv.ctx.running_port.lock().ok().and_then(|g| *g);
+    adm_core::common::utils::logger::web_event(
+        level,
+        adm_core::common::utils::logger::category::RPC,
+        "RPC",
+        &format!("web rpc {} -> HTTP {} ({}ms)", cmd, status, ms),
+        json!({
+            "cmd": cmd,
+            "status": status,
+            "ok": status < 400,
+            "duration_ms": ms,
+            "model_id": model_id,
+            "port": port,
+            "ip": ip,
+        }),
+    );
+}
+
 pub async fn dispatch(
     State(srv): State<Arc<AppSrv>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Path(cmd): Path<String>,
     body: Bytes,
 ) -> Response {
+    let started = std::time::Instant::now();
+    let ip = addr.ip().to_string();
+    let resp = route(srv.clone(), cmd.clone(), body).await;
+    log_rpc(&srv, &cmd, &resp, started, &ip);
+    resp
+}
+
+async fn route(srv: Arc<AppSrv>, cmd: String, body: Bytes) -> Response {
     if !KNOWN.contains(&cmd.as_str()) {
         return not_found(&cmd);
     }
@@ -275,7 +349,7 @@ pub async fn dispatch(
         "load_settings" => to_value(settings::load_settings(ctx.clone()).await),
         "get_app_version" => to_value(settings::get_app_version(ctx.clone()).await),
         "read_log" => match parse::<ReadLogArgs>(&body) {
-            Ok(a) => to_value(settings::read_log(a.date).await),
+            Ok(a) => to_value(settings::read_log(a.date, a.format).await),
             Err(resp) => return resp,
         },
         "list_log_dates" => to_value(settings::list_log_dates().await),

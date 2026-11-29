@@ -67,6 +67,18 @@ pub async fn serve(opts: ServeOptions) -> Result<(), AppError> {
     let listener = match tokio::net::TcpListener::bind(&addr).await {
         Ok(l) => l,
         Err(e) => {
+            adm_core::common::utils::logger::web_event(
+                "ERROR",
+                adm_core::common::utils::logger::category::SERVER,
+                "SERVER",
+                &format!("监听 {} 失败: {}", addr, e),
+                serde_json::json!({
+                    "event": "serve.bind_failed",
+                    "host": opts.host,
+                    "port": opts.port,
+                    "error": e.to_string(),
+                }),
+            );
             return Err(AppError::msg(format!(
                 "PORT_IN_USE|端口 {} 无法监听（{}）。若已有实例在运行，请直接访问对应地址；否则换 --port。",
                 addr, e
@@ -75,8 +87,29 @@ pub async fn serve(opts: ServeOptions) -> Result<(), AppError> {
     };
 
     let local = listener.local_addr().ok();
-    test_ui::set_main_port(local.map(|a| a.port()).unwrap_or(opts.port));
+    let listen_port = local.map(|a| a.port()).unwrap_or(opts.port);
+    test_ui::set_main_port(listen_port);
     print_banner(&state, local, &opts);
+    adm_core::common::utils::logger::web_event(
+        "INFO",
+        adm_core::common::utils::logger::category::SERVER,
+        "SERVER",
+        &format!(
+            "adm v{} 开始监听 {}:{}（auth={}，web={}）",
+            adm_core::VERSION,
+            opts.host,
+            listen_port,
+            if state.auth.no_auth { "off" } else { "token" },
+            if opts.web_dir.is_some() { "disk" } else { "embedded" }
+        ),
+        serde_json::json!({
+            "event": "serve.start",
+            "host": opts.host,
+            "port": listen_port,
+            "no_auth": opts.no_auth,
+            "web_dir": opts.web_dir.as_ref().map(|p| p.display().to_string()),
+        }),
+    );
     let pid_path = ctx.paths.data.join("adm.pid");
     write_pid(&pid_path, local);
 
@@ -115,6 +148,16 @@ pub async fn serve(opts: ServeOptions) -> Result<(), AppError> {
     // 退出清理必须无条件执行（与旧版 Tauri RunEvent::ExitRequested 等价）
     adm_core::lifecycle::cleanup_processes(&shutdown_ctx);
     let _ = std::fs::remove_file(&shutdown_pid);
+    adm_core::common::utils::logger::web_event(
+        "INFO",
+        adm_core::common::utils::logger::category::SERVER,
+        "SERVER",
+        "adm 服务退出",
+        serde_json::json!({
+            "event": "serve.stop",
+            "uptime_secs": state.started.elapsed().as_secs(),
+        }),
+    );
 
     result
 }

@@ -5,6 +5,14 @@ use crate::ctx::Ctx;
 
 /// 清理所有子进程（模型 / 容器）。幂等，重复调用安全。
 pub fn cleanup_processes(ctx: &Ctx) {
+    // 标记「预期停止」：引擎退出线程据此不把这次退出当成异常（不误报 OOM/崩溃）
+    let stopping_model = ctx
+        .running_model_id
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .unwrap_or_default();
+    ctx.begin_stop(&stopping_model);
     // 强杀记录中的模型/SD 进程（整棵进程树）
     let pid_opt = ctx.running_process.lock().ok().and_then(|l| *l);
     if let Some(pid) = pid_opt {
@@ -14,6 +22,16 @@ pub fn cleanup_processes(ctx: &Ctx) {
     // 推理引擎容器：多机 rank-0 先清理远端节点，再删本机容器
     let container_opt = ctx.running_container.lock().ok().and_then(|l| l.clone());
     if let Some(container) = container_opt {
+        // 明确记录「模型随 ADM 退出而停止」：否则下次只看到 docker 里空空如也、
+        // 页面显示未启动，误以为模型自己崩了
+        crate::common::utils::logger::write_log(
+            "INFO",
+            "MODEL",
+            &format!(
+                "ADM 退出：按设计停止模型容器 {}（模型不会在 ADM 之外继续运行）；如需常驻请用 systemd 托管 adm serve",
+                container
+            ),
+        );
         if container.ends_with("-rank-0") {
             if let Ok(json) = std::fs::read_to_string(&ctx.paths.config) {
                 if let Ok(parsed) = serde_json::from_str::<crate::common::types::Settings>(&json) {

@@ -7,14 +7,18 @@ declare global {
   interface Window {
     /** Tauri invoke（index.html 初始化时暴露给所有视图模块） */
     __adm_invoke: (cmd: string, args?: Record<string, unknown>) => Promise<any>;
-    /** Tauri event.listen（返回 unlisten 函数的 Promise） */
-    __adm_listen: (event: string, handler: (event: { payload: any }) => void) => Promise<() => void>;
+    /** 订阅后端事件（api.js listen），返回取消订阅函数 */
+    __adm_listen: (event: string, handler: (event: { payload: any }) => void) => () => void;
+    /** 独立 SSE 订阅大体量主题（如 model-log），返回取消订阅函数 */
+    __adm_listen_isolated: (event: string, handler: (event: { payload: any }) => void) => () => void;
     /** 跨视图共享状态（systemInfo / runningModelId / modelList 等） */
     __adm_state: {
       systemInfo: any;
       runningModelId: string | null;
       runningModelPort: number | null;
       startingModelId: string | null;
+      /** 最近一次模型异常退出的结论（model-stopped.reason，OOM/崩溃等） */
+      lastModelExitReason?: string;
       pullProgress: Record<string, number>;
       localModels: any[];
       partFiles: Record<string, any>;

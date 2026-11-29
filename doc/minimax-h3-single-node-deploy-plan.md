@@ -2,7 +2,7 @@
 
 > 目标机型：DGX Spark（GB10，128 GB 统一内存，ARM64 + CUDA 13，sm121）
 > **主方案**：Docker + ComfyUI，权重用 **NVFP4-AWQ 编码器 + 量化 DiT**，**首次打开由 ComfyUI 自动下载**
-> **入口**：底部导航**「视频生成」Tab** —— 镜像下载、权重下载、启动/停止/状态/首次指引全部在该页内（首页模型列表**不出现** ComfyUI 卡片；运行日志写入 `<data>/logs/YYYY-MM-DD.log`，见「设置 → 运行日志」）
+> **入口**：底部导航**「视频生成」Tab** —— 镜像下载、权重下载、启动/停止/状态/首次指引全部在该页内（首页模型列表**不出现** ComfyUI 卡片；运行日志写入 `<data>/logs/YYYY-MM-DD.jsonl`，见「设置 → 运行日志」）
 > 状态：**已实现**（附录 A 全部落地；本文件保留为设计与运维参考）
 
 ---
@@ -134,7 +134,7 @@ docker build -t adm-comfyui-h3:nvfp4-20260916 scripts/docker/h3-comfyui
 
 | 路径 | 适用 | 做法 | 说明 |
 |---|---|---|---|
-| **A. 应用内一键（默认）** | 有外网/镜像加速 | 「视频生成」页 → 「下载镜像」（`docker pull <engine_image>`，日志落盘到 `<data>/logs/YYYY-MM-DD.log`；镜像由手工脚本构建并推送，见 §4.1）→ 「下载权重」（`model_download_files` 中的 `Comfy-Org/MiniMax-H3/<路径或通配>` 条目 ≈67 GB，支持断点续传/停止） | 与模型下载链路同源（hf-mirror/代理、`.done` 标记）；落盘到 `<data>/models/MiniMax-H3-ComfyUI/{diffusion_models,text_encoders,vae,loras,embeddings}` 并整体挂载为 `/opt/ComfyUI/models` |
+| **A. 应用内一键（默认）** | 有外网/镜像加速 | 「视频生成」页 → 「下载镜像」（`docker pull <engine_image>`，日志落盘到 `<data>/logs/YYYY-MM-DD.jsonl`；镜像由手工脚本构建并推送，见 §4.1）→ 「下载权重」（`model_download_files` 中的 `Comfy-Org/MiniMax-H3/<路径或通配>` 条目 ≈67 GB，支持断点续传/停止） | 与模型下载链路同源（hf-mirror/代理、`.done` 标记）；落盘到 `<data>/models/MiniMax-H3-ComfyUI/{diffusion_models,text_encoders,vae,loras,embeddings}` 并整体挂载为 `/opt/ComfyUI/models` |
 | B. ComfyUI 弹窗自助 | 首次只想跑 FL2VA | 启动容器 → 打开 WebUI → 打开官方模板 → 跟随弹窗下载（≈44 GB） | 直连 huggingface.co（受限时改用路径 A）；与 A 落盘目录相同，可混用/续下。⚠️ 清单默认带 `--disable-api-nodes`（禁云 API/前端外联），若该参数导致弹窗下载不可用，可临时从 `engine_command` 去掉它或直接用路径 A |
 | C. 离线预置 | 纯离线/内网 | `./scripts/docker/h3-comfyui/download-comfy-h3.sh minimal|ref2va|all`（默认 `<data>/models/MiniMax-H3-ComfyUI`，`ADM_COMFYUI_WEIGHTS` 可覆盖）+ `HF_HUB_OFFLINE=1` | 与 A 目录一致；镜像用 `docker build`（或在有网机器构建后 `docker save/load` 导入） |
 
@@ -192,7 +192,7 @@ docker build -t adm-comfyui-h3:nvfp4-20260916 scripts/docker/h3-comfyui
 │ │ [ 停止当前模型并启动 ComfyUI ]                                     │ │
 │ └─────────────────────────────────────────────────────────────────────┘ │
 │ ┌ 日志 ───────────────────────────────────────────────────────────────┐ │
-│ │ 运行日志按统一格式写入 <data>/logs/YYYY-MM-DD.log  [ 打开日志目录 ] │ │
+│ │ 运行日志按统一 JSONL 写入 <data>/logs/YYYY-MM-DD.jsonl  [ 打开日志目录 ] │ │
 │ └─────────────────────────────────────────────────────────────────────┘ │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
@@ -328,7 +328,7 @@ WebUI 内（首次）：
 |---|---|
 | 启动/停止 | 「视频生成」页按钮（后端 `start_model` / `stop_model`，容器 `adm-comfyui-<model_id>`）；异常残留：`docker rm -f adm-comfyui-<model_id>` |
 | 下载镜像 / 下载权重 | 同页「环境准备」卡：镜像拉取与下载进度都在页内（`comfyui_setup_status` 显示镜像/权重状态、缺失文件与目录） |
-| 日志 | 统一写入 `<data>/logs/YYYY-MM-DD.log`（格式 `[时间] [级别] [标签] 内容`，设置页「运行日志」可查看/清空/打开目录）；容器输出（含权重加载与推理进度）同样落盘 |
+| 日志 | 统一写入 `<data>/logs/YYYY-MM-DD.jsonl`（JSONL：`source` / `category` / `tag` / `model_id` / `stream`，设置页「运行日志」可查看/清空/打开目录/导出）；容器输出（含权重加载与推理进度）同样落盘 |
 | 健康检查 | `curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8188/system_stats` → `200` |
 | 端口变更 | 页内修改（默认 8188）→ 重启容器 |
 | 镜像更新 | 手工脚本重新构建并 push（新 tag）→ 页内「下载镜像」拉新版本（镜像已存在会自动跳过；需强制刷新先 `docker rmi <image>`）→ 页内「重启」 |
@@ -449,7 +449,7 @@ WebUI 内（首次）：
 
 | 日期 | 变更 |
 |---|---|
-| 2026-09-16 | **页内日志栏移除**：「视频生成」页不再显示日志（删除日志卡片/清空按钮/`model-log` 渲染），改为「日志」行提示 + 「打开日志目录」按钮；ComfyUI 启动/停止/拉镜链路统一走 `logger::model_log`（落盘 `<data>/logs/YYYY-MM-DD.log`，统一格式 `[时间][级别][标签]内容`）+ `model-log` 事件，日志以「设置 → 运行日志」/本地文件为准 |
+| 2026-09-16 | **页内日志栏移除**：「视频生成」页不再显示日志（删除日志卡片/清空按钮/`model-log` 渲染），改为「日志」行提示 + 「打开日志目录」按钮；ComfyUI 启动/停止/拉镜链路统一走 `logger::model_log`（落盘统一 JSONL 运行日志，带 `source=docker` / `category=model.runtime` / `model_id` / `stream`）+ `model-log` 事件，日志以「设置 → 运行日志」/本地文件为准 |
 | 2026-09-16 | **权重完整性按清单逐文件校验**：`comfyui_setup_status` 接收 `model_download_files`，经 HF API（失败退回 `.hfd/manifest`）解析期望清单后逐文件比对大小——「文件已完整但残留陈旧 `.aria2` 控件」不再误判为「已中断」，并能列出缺失文件名；页面显示「已下载 x / 共 y GB · 缺失 n 个文件」（tooltip 列文件名） |
 | 2026-09-16 | **删除 SGLang 备选路径文档**：`AGENTS.md` 的「H3 备选：SGLang 生产路径」条目与本文附录 C（含启用片段）整体移除，Dockerfile/compose 注释与本文对比性描述改为「BF16 方案」；SGLang 引擎支持本身保留（供清单中其他模型如 `Ling-3.0-flash-VL` 使用） |
 | 2026-09-15 | 首版：单机 Docker + SGLang 生产方案（含 model.json 字段、就绪探活、API、量化路线） |

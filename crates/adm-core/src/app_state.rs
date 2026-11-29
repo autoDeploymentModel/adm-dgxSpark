@@ -28,6 +28,36 @@ pub struct AppState {
     /// 启动进行中标志：挡住重复点击 / 并发触发的 start_model
     /// （两次启动会把同一台机器上的 head 拉起两次，两个实例抢 master 端口直接崩）
     pub start_in_progress: Mutex<bool>,
+    /// 「预期停止」标记（模型 ID）：由 stop_model / 退出清理设置，由退出监控线程消费。
+    /// 保存模型 ID 而非 bool，避免旧进程的退出监控在新模型启动后误命中。
+    pub stop_expected: Mutex<Option<String>>,
+}
+
+/// 「停止中」守卫：只有非正常返回（`?` bail）才清除标记；
+/// 正常停止路径调用 [`StopGuard::disarm`] 保留标记，等退出监控线程消费。
+pub struct StopGuard<'a> {
+    state: &'a AppState,
+    model_id: String,
+    disarmed: bool,
+}
+
+impl<'a> StopGuard<'a> {
+    pub fn new(state: &'a AppState, model_id: impl Into<String>) -> Self {
+        Self { state, model_id: model_id.into(), disarmed: false }
+    }
+
+    /// 停止流程正常结束：标记留给退出监控线程消费（由 `take_stop_expected` 清除）。
+    pub fn disarm(mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for StopGuard<'_> {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            self.state.clear_stop_if(&self.model_id);
+        }
+    }
 }
 
 /// 「启动进行中」守卫：start_model 无论正常返回还是中途 bail，Drop 时都会解除标志。
@@ -58,6 +88,7 @@ impl AppState {
             model_running: Mutex::new(false),
             model_generation: Mutex::new(0),
             start_in_progress: Mutex::new(false),
+            stop_expected: Mutex::new(None),
         }
     }
 
@@ -74,6 +105,30 @@ impl AppState {
     /// 退出「启动中」状态（启动流程结束 / 失败时调用，正常由 StartGuard Drop 触发）
     pub fn end_start(&self) {
         *self.start_in_progress.lock().unwrap_or_else(|e| e.into_inner()) = false;
+    }
+
+    /// 标记「预期停止」（stop_model / 退出清理开头调用）
+    pub fn begin_stop(&self, model_id: &str) {
+        *self.stop_expected.lock().unwrap_or_else(|e| e.into_inner()) = Some(model_id.to_string());
+    }
+
+    /// 退出监控线程消费预期停止标记：命中返回 true 并清除，避免影响下一次异常退出判断
+    pub fn take_stop_expected(&self, model_id: &str) -> bool {
+        let mut g = self.stop_expected.lock().unwrap_or_else(|e| e.into_inner());
+        let hit = matches!(g.as_deref(), Some(k) if k.is_empty() || k == model_id);
+        if hit {
+            *g = None;
+        }
+        hit
+    }
+
+    /// 仅清除指定模型的标记（stop_model 非正常返回路径）
+    fn clear_stop_if(&self, model_id: &str) {
+        let mut g = self.stop_expected.lock().unwrap_or_else(|e| e.into_inner());
+        let hit = matches!(g.as_deref(), Some(k) if k.is_empty() || k == model_id);
+        if hit {
+            *g = None;
+        }
     }
 
     #[allow(dead_code)]
@@ -109,5 +164,25 @@ impl AppState {
     #[allow(dead_code)]
     pub fn get_model_generation(&self) -> u64 {
         *self.model_generation.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_marker_is_model_scoped_and_consumed_once() {
+        let state = AppState::new();
+        state.begin_stop("m1");
+        // 其他模型的退出监控不能消费/清除该标记
+        assert!(!state.take_stop_expected("m2"));
+        assert!(state.take_stop_expected("m1"));
+        // 已消费：下一次异常退出不会被误判为预期停止
+        assert!(!state.take_stop_expected("m1"));
+
+        // 空标记（未知模型 ID）作为通配，兼容清理路径
+        state.begin_stop("");
+        assert!(state.take_stop_expected("any-model"));
     }
 }

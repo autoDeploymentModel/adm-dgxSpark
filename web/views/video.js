@@ -230,7 +230,7 @@ const template = `
     </div>
     <div class="video-row">
       <span class="video-label">${_t("日志")}</span>
-      <span class="video-value" id="video-log-hint">${_t("运行日志按统一格式写入本地文件（设置 → 运行日志 可查看）")}</span>
+      <span class="video-value" id="video-log-hint">${_t("运行日志按统一 JSONL 写入本地文件（设置 → 运行日志 可查看，adm logs --json 可导出）")}</span>
       <button id="video-open-logs" class="video-btn video-btn-ghost video-btn-sm video-inline-btn">${_t("打开日志目录")}</button>
     </div>
     <div class="video-mounts" id="video-setup-paths">--</div>

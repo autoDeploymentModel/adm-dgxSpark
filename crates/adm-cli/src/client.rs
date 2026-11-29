@@ -96,6 +96,15 @@ pub async fn require_server() -> Endpoint {
                 "未检测到运行中的 adm 服务（{}）。请先执行 `adm serve` 或 `systemctl start adm`。",
                 data_dir().join("adm.pid").display()
             );
+            adm_core::common::utils::logger::cli_event(
+                "ERROR",
+                "未检测到运行中的 adm 服务，命令中止",
+                serde_json::json!({
+                    "phase": "error",
+                    "exit": 4,
+                    "reason": "service_unavailable",
+                }),
+            );
             std::process::exit(4);
         }
     }

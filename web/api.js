@@ -70,7 +70,11 @@ export function listen(topic, cb) {
   scheduleRebuild();
   return function unsubscribe() {
     const set = handlers.get(topic);
-    if (set) set.delete(cb);
+    if (!set) return;
+    set.delete(cb);
+    // 取消订阅后同步收缩 SSE topics（如离开日志页时退掉 model-log）
+    if (set.size === 0) handlers.delete(topic);
+    scheduleRebuild();
   };
 }
 
@@ -134,6 +138,62 @@ function setStreamOk(ok) {
   try {
     window.dispatchEvent(new CustomEvent("adm-stream", { detail: { ok: ok } }));
   } catch (_) {}
+}
+
+// ===== 独立主题订阅（model-log 这类默认不订阅、量大的主题）=====
+// 单开一条 SSE，生命周期跟随订阅者；不参与主连接 topics 重建，避免切换日志页时
+// 主连接重连丢 model-started / model-stopped 等状态事件。
+const isoHandlers = new Map();
+let isoSource = null;
+
+/**
+ * 订阅单个大体量主题（独立 SSE 连接）。
+ * @param {string} topic
+ * @param {(event: { payload: any }) => void} cb
+ * @returns {() => void} 取消订阅
+ */
+export function listenIsolated(topic, cb) {
+  if (!isoHandlers.has(topic)) isoHandlers.set(topic, new Set());
+  isoHandlers.get(topic).add(cb);
+  rebuildIsolated();
+  return function unsubscribe() {
+    const set = isoHandlers.get(topic);
+    if (!set) return;
+    set.delete(cb);
+    if (set.size === 0) isoHandlers.delete(topic);
+    rebuildIsolated();
+  };
+}
+
+function rebuildIsolated() {
+  const topics = Array.from(isoHandlers.keys());
+  if (topics.length === 0) {
+    if (isoSource) { isoSource.close(); isoSource = null; }
+    return;
+  }
+  if (isoSource) { isoSource.close(); isoSource = null; }
+
+  const es = new EventSource("/api/events?topics=" + encodeURIComponent(topics.join(",")));
+  isoSource = es;
+  topics.forEach(function (topic) {
+    es.addEventListener(topic, function (ev) {
+      let payload = null;
+      try {
+        payload = ev.data ? JSON.parse(ev.data) : null;
+      } catch (_) {
+        payload = null;
+      }
+      const set = isoHandlers.get(topic);
+      if (!set) return;
+      set.forEach(function (fn) {
+        try {
+          fn({ payload: payload });
+        } catch (err) {
+          console.error("[api] isolated event handler error:", topic, err);
+        }
+      });
+    });
+  });
 }
 
 /** 退出登录（清除服务端会话） */
