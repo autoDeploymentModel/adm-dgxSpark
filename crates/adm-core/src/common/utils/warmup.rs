@@ -31,8 +31,15 @@ const MODEL_WAIT_TRIES: usize = 90;
 const MODEL_WAIT_INTERVAL_SECS: u64 = 10;
 
 /// 就绪后异步触发预热：立即返回，后台任务的任何失败都只记日志。
+///
+/// 调用方包括 `std::thread` 里的引擎日志转发线程（不是 Tokio runtime 线程）。
+/// 直接 `tokio::spawn` 在没有 runtime context 时会 panic，导致日志线程退出、
+/// 管道读端被关闭，随后 `docker exec` 写日志收到 SIGPIPE 被杀，连带引擎退出。
+/// 因此这里显式区分：有 runtime 用其 Handle；没有则自建 current-thread runtime。
 pub fn spawn(app: Arc<Ctx>, model_id: String, port: u16, engine: &'static str) {
-    let _ = tokio::spawn(async move {
+    let log_app = app.clone();
+    let log_model_id = model_id.clone();
+    let task = async move {
         if let Err(e) = run(&app, &model_id, port, engine).await {
             model_log(
                 &app,
@@ -43,7 +50,34 @@ pub fn spawn(app: Arc<Ctx>, model_id: String, port: u16, engine: &'static str) {
                 "stdout",
             );
         }
-    });
+    };
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => {
+            handle.spawn(task);
+        }
+        Err(_) => {
+            std::thread::spawn(move || {
+                match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => {
+                        rt.block_on(task);
+                    }
+                    Err(e) => {
+                        model_log(
+                            &log_app,
+                            &log_model_id,
+                            "WARN",
+                            "WARMUP",
+                            &format!("[warmup] 创建预热 runtime 失败：{}", e),
+                            "stdout",
+                        );
+                    }
+                }
+            });
+        }
+    }
 }
 
 /// 模型是否仍为当前运行实例（停止/切换/重启后预热静默退出，避免对旧/新实例重复预热）。
@@ -274,5 +308,29 @@ async fn post_json(
             status.as_u16(),
             body.chars().take(160).collect::<String>()
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::spawn;
+    use crate::{Ctx, Paths};
+
+    #[test]
+    fn spawn_from_plain_thread_does_not_panic() {
+        let dir = std::env::temp_dir().join("adm-warmup-test");
+        let ctx = Ctx::new(Paths {
+            data: dir.clone(),
+            models: dir.join("models"),
+            logs: dir.join("logs"),
+            config: dir.join("config.json"),
+        });
+        let caller = std::thread::spawn(move || {
+            spawn(ctx, "not-running".to_string(), 1, "vLLM");
+        });
+        assert!(
+            caller.join().is_ok(),
+            "std::thread 中触发预热不能 panic（否则会关闭引擎日志管道）"
+        );
     }
 }
