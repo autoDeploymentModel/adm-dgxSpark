@@ -594,6 +594,7 @@ const template = `
             <div class="param-input" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
               <select id="log-date-select" style="min-width:160px;width:auto;"></select>
               <button class="btn-reset" id="log-refresh-btn" style="margin:0;padding:6px 16px;font-size:13px;">${_t("刷新")}</button>
+              <button class="btn-reset" id="log-export-btn" style="margin:0;padding:6px 16px;font-size:13px;">${_t("导出日志")}</button>
               <button class="btn-reset" id="log-open-dir-btn" style="margin:0;padding:6px 16px;font-size:13px;">${_t("复制日志目录")}</button>
               <button class="btn-reset" id="log-clear-btn" style="margin:0;padding:6px 16px;font-size:13px;">${_t("清空日志")}</button>
             </div>
@@ -1489,6 +1490,25 @@ export default {
     if (logRefresh) logRefresh.addEventListener("click", function() {
       var sel = document.getElementById("log-date-select");
       loadLogContent(sel ? sel.value : null);
+    });
+    var logExportBtn = document.getElementById("log-export-btn");
+    if (logExportBtn) logExportBtn.addEventListener("click", async function() {
+      var sel = document.getElementById("log-date-select");
+      var date = sel && sel.value ? sel.value : todayStr();
+      try {
+        var content = await invoke()("read_log", { date: date });
+        if (!content || !String(content).trim()) { showToast(_t("暂无日志")); return; }
+        var blob = new Blob([String(content)], { type: "text/plain;charset=utf-8" });
+        var url = URL.createObjectURL(blob);
+        var a = document.createElement("a");
+        a.href = url;
+        a.download = "adm-log-" + date + ".log";
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        setTimeout(function() { URL.revokeObjectURL(url); }, 0);
+        showToast(_t("日志已导出: ") + a.download);
+      } catch (e) { showToast(_t("导出失败: ") + e, true); }
     });
     var logOpenDir = document.getElementById("log-open-dir-btn");
     if (logOpenDir) logOpenDir.addEventListener("click", async function() {
