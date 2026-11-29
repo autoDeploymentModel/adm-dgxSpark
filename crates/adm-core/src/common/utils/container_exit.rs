@@ -47,9 +47,17 @@ fn run_docker(args: &[&str]) -> (bool, String) {
 }
 
 /// 由 inspect 结果给出中文结论。`inspect_ok=false` 表示容器已不存在。
-fn classify(inspect_ok: bool, exit_code: Option<i64>, oom_killed: Option<bool>) -> String {
+fn classify(inspect_ok: bool, status: &str, exit_code: Option<i64>, oom_killed: Option<bool>) -> String {
     if !inspect_ok {
         return "容器已不存在（可能已被外部 docker rm、镜像加速器清理或 docker daemon 重启），无法取得退出码".to_string();
+    }
+    // 运行中（或重启中）的容器 ExitCode 字段恒为 0、FinishedAt 为空，不能据此判断引擎正常退出
+    if status == "running" || status == "restarting" || status == "paused" {
+        return format!(
+            "引擎前台进程已退出，但容器仍在运行（状态 {}）：退出码对运行中容器无意义。\
+             若引擎已转后台运行可继续使用；否则请查看容器日志尾部确认",
+            status
+        );
     }
     let exit_code = exit_code.unwrap_or(-1);
     if oom_killed == Some(true) {
@@ -92,7 +100,7 @@ pub fn diagnose(_app: &Ctx, model_id: &str, engine: &str, container: &str) -> Co
         state_error = parts.next().unwrap_or("").trim().to_string();
         out.finished_at = parts.next().unwrap_or("").trim().to_string();
     }
-    out.summary = classify(inspect_ok, out.exit_code, out.oom_killed);
+    out.summary = classify(inspect_ok, &out.status, out.exit_code, out.oom_killed);
 
     let (logs_ok, logs) = run_docker(&["logs", "--tail", "80", container]);
     out.logs_tail = logs.clone();
@@ -151,20 +159,28 @@ mod tests {
 
     #[test]
     fn oom_and_signals_are_distinguished() {
-        let oom = classify(true, Some(137), Some(true));
+        let oom = classify(true, "exited", Some(137), Some(true));
         assert!(oom.contains("OOM"), "{}", oom);
         assert!(oom.contains("显存利用率"), "{}", oom);
         // SIGKILL 但非 OOM：不能误报成内存不足
-        let killed = classify(true, Some(137), Some(false));
+        let killed = classify(true, "exited", Some(137), Some(false));
         assert!(!killed.contains("OOM Killer"), "{}", killed);
-        assert!(classify(true, Some(143), Some(false)).contains("SIGTERM"));
+        assert!(classify(true, "exited", Some(143), Some(false)).contains("SIGTERM"));
     }
 
     #[test]
     fn normal_exit_and_missing_container_are_distinguished() {
-        assert!(classify(true, Some(0), Some(false)).contains("正常退出"));
-        assert!(classify(false, None, None).contains("容器已不存在"));
-        let segv = classify(true, Some(139), Some(false));
+        assert!(classify(true, "exited", Some(0), Some(false)).contains("正常退出"));
+        assert!(classify(false, "", None, None).contains("容器已不存在"));
+        let segv = classify(true, "exited", Some(139), Some(false));
         assert!(segv.contains("exit=139"), "{}", segv);
+    }
+
+    #[test]
+    fn running_container_is_not_reported_as_normal_exit() {
+        // 运行中容器 ExitCode 恒为 0：不能据此误报「引擎正常退出」
+        let running = classify(true, "running", Some(0), Some(false));
+        assert!(!running.contains("正常退出"), "{}", running);
+        assert!(running.contains("容器仍在运行"), "{}", running);
     }
 }

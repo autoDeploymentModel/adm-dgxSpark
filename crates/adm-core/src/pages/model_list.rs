@@ -3652,7 +3652,7 @@ async fn start_multi_node(
     //  - tee 同时写 `/proc/1/fd/1`（容器 PID 1 的 stdout → `docker logs <head>` 可见）
     // 这样 vllm 启动即失败（参数解析/镜像不兼容等）时，失败原因在 docker logs 里也有，
     // 不会再出现"全部日志就这些然后容器被清理"、原因不可见的情况。
-    let vllm_inner = format!("{} 2>&1 | tee /proc/1/fd/1", vllm_inner_cmd);
+    let vllm_inner = format!("set -o pipefail; {} 2>&1 | tee /proc/1/fd/1", vllm_inner_cmd);
     crate::common::utils::logger::model_log(app, model_id, "INFO", "MODEL", &format!("[多机] 本机（rank 0）启动 {}（docker exec -i）", if is_sglang { "sglang.launch_server（多机模式）" } else { "vllm serve（mp 多机模式）" }), "stdout");
     let mut child = {
         let mut cmd = crate::common::utils::platform::docker_cmd();
@@ -3772,15 +3772,52 @@ async fn start_multi_node(
 
         if let Some(h) = stdout_handle { let _ = h.join(); }
         if let Some(h) = stderr_handle { let _ = h.join(); }
-        let _ = child.wait();
+        let exit = child.wait();
+
+        // 多机：child 是 `docker exec -i` 的前台客户端，容器由 `sleep infinity` 保活。
+        // 前台命令结束 ≠ 引擎退出（引擎可能转入后台/多进程继续服务），此时按容器退出处理
+        // 会误报「模型已退出」并 `docker rm -f` 掉仍在工作的容器。
+        if exit.as_ref().map(|s| s.success()).unwrap_or(false) && engine_api_alive(port) {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            if engine_api_alive(port) {
+                crate::common::utils::logger::model_log(
+                    &app_clone2,
+                    &model_id_clone2,
+                    "WARN",
+                    "MODEL",
+                    &format!(
+                        "[多机] 前台引擎进程已退出（exit=0），但 http://127.0.0.1:{} 仍可访问：判定为引擎转入后台运行，保留容器与运行状态（如需停止请点「停止模型」）",
+                        port
+                    ),
+                    "stdout",
+                );
+                // 前台子进程已结束：清掉 pid，避免停止时误杀被系统复用的 PID
+                if let Ok(mut g) = app_clone2.st().running_process.lock() {
+                    *g = None;
+                }
+                return;
+            }
+        }
 
         // 引擎已退出（启动即失败 / OOM / 段错）：删容器前抓退出码 / OOMKilled / 日志尾部并落盘，
         // 否则「启动成功后服务凭空消失」时既查不到容器也看不到原因。用户主动停止时不报异常。
+        let code_note = exit
+            .as_ref()
+            .ok()
+            .and_then(|s| s.code())
+            .map(|c| format!("exit={}", c))
+            .unwrap_or_else(|| "被信号终止".to_string());
+        crate::common::utils::logger::write_log(
+            "WARN",
+            "MODEL",
+            &format!("[{}] [多机] 前台引擎进程已结束（{}），开始退出诊断", model_id_clone2, code_note),
+        );
         let stopped_payload = collect_exit_and_notify(
             &app_clone2,
             &model_id_clone2,
             engine_tag,
             &container_clone0,
+            Some(&code_note),
         );
 
         // 容器退出：清理本机容器与状态，并尽力停止远端节点
@@ -3888,16 +3925,53 @@ async fn start_multi_node(
 /// 引擎容器退出收尾（删容器之前调用）：抓退出码 / OOMKilled / 日志尾部并落盘，
 /// 异常退出时写 ERROR 日志 + `model-log`，返回带 `reason` 的 `model-stopped` payload。
 /// 用户主动停止（`stop_model` / 退出清理置位）视为预期退出，不带 reason。
+/// 引擎服务是否仍可访问。
+///
+/// 多机模式的前台进程是 `docker exec` 客户端，容器由 `sleep infinity` 保活；
+/// 客户端退出并不代表引擎退出（引擎可能转入后台/多进程继续服务）。
+/// 这里只做最小 HTTP 探测：`GET /v1/models`，连接/读各 2s，状态行 200 视为存活。
+fn engine_api_alive(port: u16) -> bool {
+    use std::io::{Read, Write};
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut stream) = std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(2)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
+    if stream
+        .write_all(b"GET /v1/models HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .is_err()
+    {
+        return false;
+    }
+    let mut buf = [0u8; 256];
+    match stream.read(&mut buf) {
+        Ok(n) if n > 0 => {
+            let head = String::from_utf8_lossy(&buf[..n]);
+            head.starts_with("HTTP/") && head.split_whitespace().nth(1) == Some("200")
+        }
+        _ => false,
+    }
+}
+
 fn collect_exit_and_notify(
     app: &Arc<Ctx>,
     model_id: &str,
     engine: &str,
     container: &str,
+    engine_exit_note: Option<&str>,
 ) -> serde_json::Value {
     if app.st().take_stop_expected(model_id) {
         return serde_json::json!({ "model_id": model_id });
     }
-    let exit = crate::common::utils::container_exit::diagnose(app, model_id, engine, container);
+    let mut exit = crate::common::utils::container_exit::diagnose(app, model_id, engine, container);
+    // 多机：容器由 sleep infinity 保活，前台 docker exec 退出码才是引擎的真实退出码；
+    // 容器仍在运行时把它补进结论（容器 ExitCode 此时恒为 0，会误导）
+    if let Some(note) = engine_exit_note {
+        if matches!(exit.status.as_str(), "running" | "restarting" | "paused") {
+            exit.summary = format!("{}（{}）", exit.summary, note);
+        }
+    }
     crate::common::utils::logger::write_log(
         "ERROR",
         engine,
@@ -4279,7 +4353,7 @@ async fn start_comfyui_docker(
 
         // 引擎已退出：删容器前抓退出码 / OOMKilled / 日志尾部（用户主动停止时不报异常）
         let stopped_payload =
-            collect_exit_and_notify(&app_clone2, &model_id_clone2, "ComfyUI", &container_name);
+            collect_exit_and_notify(&app_clone2, &model_id_clone2, "ComfyUI", &container_name, None);
 
         // 容器退出：清理容器与状态
         let _ = crate::common::utils::platform::docker_cmd()
@@ -4669,7 +4743,7 @@ async fn start_vllm_docker(
 
         // 引擎已退出：删容器前抓退出码 / OOMKilled / 日志尾部（用户主动停止时不报异常）
         let stopped_payload =
-            collect_exit_and_notify(&app_clone2, &model_id_clone2, "vLLM", &container_name);
+            collect_exit_and_notify(&app_clone2, &model_id_clone2, "vLLM", &container_name, None);
 
         // 容器退出：清理容器与状态
         let _ = crate::common::utils::platform::docker_cmd()
@@ -5053,7 +5127,7 @@ async fn start_sglang_docker(
 
         // 引擎已退出：删容器前抓退出码 / OOMKilled / 日志尾部（用户主动停止时不报异常）
         let stopped_payload =
-            collect_exit_and_notify(&app_clone2, &model_id_clone2, "SGLang", &container_name);
+            collect_exit_and_notify(&app_clone2, &model_id_clone2, "SGLang", &container_name, None);
 
         // 容器退出：清理容器与状态
         let _ = crate::common::utils::platform::docker_cmd()

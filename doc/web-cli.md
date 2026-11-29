@@ -126,6 +126,7 @@ RPC 成功：`{"ok":true,"data":...}`；失败：`{"ok":false,"code":"...","erro
 | Docker 权限不足 | `adm-dgxSpark doctor` 看提示；设置页「一键修复」或按页面给出的 `usermod/chgrp/chmod` 命令执行后复检 |
 | 测试页 503 | 模型未运行或已停止；启动模型后重新打开测试页。直接打开 `/test-ui/` 时服务端会按真实运行态转发（无需先打开控制台测试页）；仍 503 说明后端确实没有运行中的模型 |
 | 测试页一直停在加载中 | 现在分别在 `start_test_ui`（10s）、`/test-ui/props`（8s）、iframe 导航（25s）设了超时并显示原因；按提示确认模型已完全启动后点「刷新」，或用「在浏览器中打开」 |
+| 多机模型提示「引擎进程正常退出（exit=0）」 | 多机前台是 `docker exec` 客户端，容器由 `sleep infinity` 保活，前台退出≠引擎退出；现在先探测 `/v1/models`，仍可访问则保留容器与运行状态。若确实不可访问，诊断报告里的容器日志尾部才是真实原因（管道已加 `pipefail`，退出码不再被 `tee` 掩盖） |
 | 下载/启动请求超时 | 进度以 SSE 为准；反代需 `proxy_read_timeout 3600s` |
 | 数据目录属主错乱 | 不要用 root 跑服务；`sudo chown -R $USER <data>` |
 
