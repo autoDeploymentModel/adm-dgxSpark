@@ -1,22 +1,22 @@
 # ADM-BE 部署与运维（无 GUI / Web 控制台）
 
-`adm` 是单二进制：进程内跑 HTTP 服务，浏览器打开即为完整控制台；模型/容器/Docker/SSH 操作与旧桌面版完全一致。
+`adm-dgxSpark` 是单二进制：进程内跑 HTTP 服务，浏览器打开即为完整控制台；模型/容器/Docker/SSH 操作与旧桌面版完全一致。
 
 ## 1. 安装
 
 ```bash
-tar -xzf adm-1.0.7-x86_64-unknown-linux-gnu.tar.gz -C /
-# 解压后二进制位于 /usr/bin/adm
+tar -xzf adm-dgxSpark-aarch64-linux.tar.gz -C /
+# 解压后二进制位于 /usr/bin/adm-dgxSpark
 ```
 
-> 发布产物只有二进制 tar.gz（不打 .deb）；如需系统级管理，用下面的 `adm service install`。
+> 发布产物只有二进制 tar.gz（不打 .deb）；如需系统级管理，用下面的 `adm-dgxSpark service install`。
 
 依赖：Docker（daemon 可用，当前用户能执行 `docker ps`）。GPU 机型需 NVIDIA 驱动 + `nvidia-smi`。
 
 ## 2. 首次启动
 
 ```bash
-adm serve                 # 默认监听 0.0.0.0:7788
+adm-dgxSpark serve                 # 默认监听 0.0.0.0:7788
 ```
 
 首次启动会：
@@ -33,7 +33,7 @@ token:  /home/user/.local/share/com.adm.be/token
 数据目录: /home/user/.local/share/com.adm.be
 ```
 
-浏览器打开后输入 token 登录（会话 7 天，HttpOnly cookie）。`adm token` 可随时查看，`adm token --rotate` 轮换（重启服务生效）。
+浏览器打开后输入 token 登录（会话 7 天，HttpOnly cookie）。`adm-dgxSpark token` 可随时查看，`adm-dgxSpark token --rotate` 轮换（重启服务生效）。
 
 常用参数：
 
@@ -49,7 +49,7 @@ token:  /home/user/.local/share/com.adm.be/token
 ## 3. systemd
 
 ```bash
-sudo adm service install --user $USER   # 写入 /etc/systemd/system/adm.service
+sudo adm-dgxSpark service install --user $USER   # 写入 /etc/systemd/system/adm.service
 sudo systemctl daemon-reload && sudo systemctl enable --now adm
 journalctl -u adm -f
 ```
@@ -79,19 +79,19 @@ Caddy 同样需要关闭响应缓冲（SSE `/api/events`）。反代使用域名
 ## 5. CLI
 
 ```
-adm serve [...]                      # 启动服务
-adm status [--json]                  # 运行态（模型/端口/uptime）
-adm model list [--json]              # 本地模型
-adm model start <id> [--device d]    # 启动（默认单机；多机配置在设置页维护）
-adm model stop
-adm model download <id> | cancel <id>
-adm config get [key]                 # 读配置（无服务时直接读 config.json）
-adm config set <key> <json|string>
-adm logs [--date YYYY-MM-DD] [-f] [--json]
-adm doctor [--json]                  # docker/GPU/token/残留容器自检
-adm token [--rotate]
-adm service install|uninstall [--print]
-adm version
+adm-dgxSpark serve [...]                      # 启动服务
+adm-dgxSpark status [--json]                  # 运行态（模型/端口/uptime）
+adm-dgxSpark model list [--json]              # 本地模型
+adm-dgxSpark model start <id> [--device d]    # 启动（默认单机；多机配置在设置页维护）
+adm-dgxSpark model stop
+adm-dgxSpark model download <id> | cancel <id>
+adm-dgxSpark config get [key]                 # 读配置（无服务时直接读 config.json）
+adm-dgxSpark config set <key> <json|string>
+adm-dgxSpark logs [--date YYYY-MM-DD] [-f] [--json]
+adm-dgxSpark doctor [--json]                  # docker/GPU/token/残留容器自检
+adm-dgxSpark token [--rotate]
+adm-dgxSpark service install|uninstall [--print]
+adm-dgxSpark version
 ```
 
 - 除 `serve` 外，检测到运行中的服务时命令走 HTTP（Bearer token）；未检测到时 `config`/`logs`/`doctor`/`token` 直接读写本机文件，`model`/`status` 会提示先启动服务。
@@ -121,10 +121,10 @@ RPC 成功：`{"ok":true,"data":...}`；失败：`{"ok":false,"code":"...","erro
 
 | 现象 | 处理 |
 |---|---|
-| 启动报端口占用 | 已有实例在跑（`adm status`）；或 `--port` 换端口 |
-| 浏览器 401 | token 错误/会话过期：重新登录；`adm token` 查看；错 5 次会限速 10s |
+| 启动报端口占用 | 已有实例在跑（`adm-dgxSpark status`）；或 `--port` 换端口 |
+| 浏览器 401 | token 错误/会话过期：重新登录；`adm-dgxSpark token` 查看；错 5 次会限速 10s |
 | 页面能开但数据不刷新 | SSE 被反代缓冲：`proxy_buffering off`、`X-Accel-Buffering: no`；确认 `/api/events` 返回 `text/event-stream` |
-| Docker 权限不足 | `adm doctor` 看提示；设置页「一键修复」或按页面给出的 `usermod/chgrp/chmod` 命令执行后复检 |
+| Docker 权限不足 | `adm-dgxSpark doctor` 看提示；设置页「一键修复」或按页面给出的 `usermod/chgrp/chmod` 命令执行后复检 |
 | 测试页 503 | 模型未运行或已停止；启动模型后重新打开测试页 |
 | 下载/启动请求超时 | 进度以 SSE 为准；反代需 `proxy_read_timeout 3600s` |
 | 数据目录属主错乱 | 不要用 root 跑服务；`sudo chown -R $USER <data>` |

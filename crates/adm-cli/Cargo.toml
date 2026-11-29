@@ -5,7 +5,7 @@ edition.workspace = true
 description = "ADM-BE command line"
 
 [[bin]]
-name = "adm"
+name = "adm-dgxSpark"
 path = "src/main.rs"
 
 [dependencies]

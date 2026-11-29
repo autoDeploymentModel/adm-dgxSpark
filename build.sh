@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# 一键编译 adm release 二进制到 dist/。
-#   ./bash.sh                              # 编译宿主平台
-#   ./bash.sh aarch64-unknown-linux-gnu    # 指定 target（交叉编译）
-#   SKIP_TYPECHECK=1 ./bash.sh             # 跳过前端 typecheck
+# 一键编译 adm-dgxSpark release 二进制到 dist/。
+#   ./build.sh                              # 编译宿主平台
+#   ./build.sh aarch64-unknown-linux-gnu    # 指定 target（交叉编译）
+#   SKIP_TYPECHECK=1 ./build.sh             # 跳过前端 typecheck
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")"
@@ -65,14 +65,14 @@ case "$HOST_TAG" in
   *) EXE="" ;;
 esac
 
-BIN="$OUT_DIR/adm$EXE"
+BIN="$OUT_DIR/adm-dgxSpark$EXE"
 if [ ! -f "$BIN" ]; then
   echo "!! 找不到编译产物：$BIN" >&2
   exit 1
 fi
 
 mkdir -p dist
-OUT="dist/adm-${VERSION}-${HOST_TAG}${EXE}"
+OUT="dist/adm-dgxSpark${EXE}"
 cp -f "$BIN" "$OUT"
 
 if command -v wc >/dev/null 2>&1; then

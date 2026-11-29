@@ -1,15 +1,19 @@
 # ADM-BE — Agent 指南
 
-无 GUI 的单二进制 `adm`：进程内跑 axum HTTP 服务，浏览器访问 `http://<host>:7788` 使用全部功能；CLI 子命令覆盖运维动作。前端为原生 HTML/CSS/JS ESM（无框架、无打包器）。
+无 GUI 的单二进制 `adm-dgxSpark`：进程内跑 axum HTTP 服务，浏览器访问 `http://<host>:7788` 使用全部功能；CLI 子命令覆盖运维动作。前端为原生 HTML/CSS/JS ESM（无框架、无打包器）。
+
+## 硬性规则
+
+- **改代码必须即时同步文档**：命令/参数、RPC 与 SSE 契约、事件字段、清单字段、部署流程、CI/构建行为一经改动，必须在同一次改动内更新对应文档（映射见文末「文档」表；契约类改 `doc/web-cli-implementation-spec.md`，运维类改 `doc/web-cli.md`）；`doc/` 有增删时同步更新本文件。不允许「先改代码、文档以后再补」。
 
 ## 开发命令（包管理器一律用 `pnpm`）
 
 ```bash
 cargo run -p adm-cli -- serve --web-dir web   # 开发模式（前端从磁盘读，刷新即生效）
-cargo build --release -p adm-cli              # 产物 target/release/adm
+cargo build --release -p adm-cli              # 产物 target/release/adm-dgxSpark
 cargo test --workspace                        # Rust 单测（含 test_ui 代理/SSE timings）
 pnpm typecheck                                # 前端类型检查（jsconfig + checkJs，改完必跑）
-adm doctor                                    # 环境自检（docker / GPU / token / 残留容器）
+adm-dgxSpark doctor                           # 环境自检（docker / GPU / token / 残留容器）
 ```
 
 ## 工程结构
@@ -17,13 +21,15 @@ adm doctor                                    # 环境自检（docker / GPU / to
 ```
 crates/adm-core/    业务逻辑（docker / ssh / 下载 / 模型管理），不依赖 axum/clap
   src/lib.rs        VERSION = workspace 版本
+  src/app_state.rs  AppState（配置 / 启动锁 / 下载集合）
   src/ctx.rs        Ctx（state + paths + EventBus），Deref<Target=AppState> 兼容历史字段访问
   src/lifecycle.rs  cleanup_processes（SIGINT/SIGTERM 时停容器/杀进程树）
+  src/common/       config / error / ssh(+ssh_pw) / types / utils（platform 等）
   src/pages/        index / hardware / model_list / settings / dgx_deploy / comfyui
-crates/adm-server/  axum：静态资源、RPC、SSE、鉴权、test_ui 同源代理
-crates/adm-cli/     bin `adm`（clap）：serve / status / model / config / logs / doctor / token / service
-web/                前端源码（index.html + views/*.js + i18n.js + api.js + types.d.ts），include_dir 内嵌
-doc/                规格与方案文档
+crates/adm-server/  axum：router / rpc / events(SSE) / auth / static_files / test_ui
+crates/adm-cli/     bin `adm-dgxSpark`（clap）：serve（默认）/ status / model / config / logs / doctor / token / service / version
+web/                前端源码（index.html + views/*.js + i18n.js + api.js + types.d.ts + model_types.json），include_dir 内嵌
+ doc/                规格与方案文档
 scripts/docker/     ComfyUI/镜像构建脚本（不参与编译）
 ```
 
@@ -80,8 +86,8 @@ scripts/docker/     ComfyUI/镜像构建脚本（不参与编译）
 
 ## 构建与发布
 
-- CI：`.github/workflows/build.yml`，`v*` 标签触发；Ubuntu x64 / arm64 各出 `adm-<ver>-<target>.tar.gz`（仅二进制，不打 deb）。
-- 版本号唯一真源：根 `Cargo.toml` 的 `[workspace.package] version`（用于 `adm version` 与更新检查）。
+- CI：`.github/workflows/build.yml`，`v*` 标签或手动 `workflow_dispatch` 触发；单 job `ubuntu-24.04-arm`（`aarch64-unknown-linux-gnu`），依次 `cargo test --workspace --target …` → `cargo build --release -p adm-cli --target …` → `strip` 打包 `dist/adm-dgxSpark-aarch64-linux.tar.gz`（内含 `/usr/bin/adm-dgxSpark`，仅二进制，不打 deb）→ 上传 artifact；标签构建再经 `softprops/action-gh-release` 发布。
+- 版本号唯一真源：根 `Cargo.toml` 的 `[workspace.package] version`（用于 `adm-dgxSpark version` 与更新检查）。
 - 前端修改必须同步 `pnpm typecheck`；Rust 改动跑 `cargo test --workspace`。
 
 ## 文档
@@ -90,7 +96,6 @@ scripts/docker/     ComfyUI/镜像构建脚本（不参与编译）
 |---|---|
 | `doc/web-cli-implementation-spec.md` | 实施规格与进度（HTTP/SSE/CLI 契约、任务分解、偏差记录） |
 | `doc/web-cli.md` | 部署与运维（systemd / 反代 / token / 排障） |
-| `doc/vllm-deployment.md` | vLLM 部署细节 |
 | `doc/dgx-direct-zero-deploy-plan.md` | DGX 双机直连部署方案 |
 | `doc/minimax-h3-single-node-deploy-plan.md` | MiniMax-H3（ComfyUI）方案 |
 | `doc/model.json` | 模型清单示例 |

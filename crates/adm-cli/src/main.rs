@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 
 #[derive(Parser)]
 #[command(
-    name = "adm",
+    name = "adm-dgxSpark",
     version = adm_core::VERSION,
     about = "ADM-BE 大模型部署控制台（无 GUI，Web 操作）"
 )]
@@ -412,7 +412,7 @@ fn apply_setting(mut cur: Value, key: &str, value: &str) -> Result<Value, String
             *slot = parsed;
             Ok(cur)
         }
-        None => Err(format!("未知配置项: {}（可用 `adm config get` 查看）", key)),
+        None => Err(format!("未知配置项: {}（可用 `adm-dgxSpark config get` 查看）", key)),
     }
 }
 
@@ -476,7 +476,7 @@ fn token(args: TokenArgs) -> i32 {
             0
         }
         Err(_) => {
-            eprintln!("token 尚未生成（首次 `adm serve` 时自动创建）：{}", path.display());
+            eprintln!("token 尚未生成（首次 `adm-dgxSpark serve` 时自动创建）：{}", path.display());
             4
         }
     }
@@ -487,13 +487,13 @@ fn service(sub: ServiceCmd) -> i32 {
     match sub {
         ServiceCmd::Install { print, user } => {
             let exe = std::env::current_exe()
-                .unwrap_or_else(|_| PathBuf::from("/usr/local/bin/adm"));
+                .unwrap_or_else(|_| PathBuf::from("/usr/local/bin/adm-dgxSpark"));
             let unit = unit_text(user.as_deref())
                 .replace("__ADM_BIN__", &exe.display().to_string());
             if print || !is_root() || cfg!(not(target_os = "linux")) {
                 println!("{}", unit);
                 if !print {
-                    println!("# 需要 root：sudo adm service install");
+                    println!("# 需要 root：sudo adm-dgxSpark service install");
                 }
                 return 0;
             }
