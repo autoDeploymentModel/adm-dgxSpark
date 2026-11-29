@@ -289,6 +289,11 @@ function handleTauriEvent(type, payload) {
   }
 }
 
+async function resume() {
+  await syncRunningState();
+  loadChatFrame();
+}
+
 export default {
   template,
   async mount(root) {
@@ -302,9 +307,9 @@ export default {
         loadChatFrame();
       });
     }
-    await syncRunningState();
-    loadChatFrame();
+    await resume();
   },
+  resume: resume,
   unmount() {
     clearLoadWatch();
   },

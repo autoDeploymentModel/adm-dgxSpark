@@ -233,11 +233,9 @@ impl Drop for AbortOnDrop {
     }
 }
 
-/// 未显式指定输出上限时注入的默认 `max_tokens`，避免无限生成占满引擎队列。
-const DEFAULT_MAX_TOKENS: i64 = 4096;
-
-/// 归一化聊天请求：补 `max_tokens` / `stream_options.include_usage`，
+/// 归一化聊天请求：补 `stream_options.include_usage`，
 /// 并兼容清理旧 llama-ui 缓存请求里的 llama.cpp 扩展字段。
+/// 不注入 `max_tokens`：测试页不限制最大输出，由模型自身决定停止条件。
 fn normalize_chat_request(body: &mut Bytes) -> bool {
     let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(body) else {
         return false;
@@ -258,21 +256,6 @@ fn normalize_chat_request(body: &mut Bytes) -> bool {
         "timings_per_token",
     ] {
         obj.remove(key);
-    }
-
-    let has_limit = ["max_tokens", "max_completion_tokens"].iter().any(|key| {
-        obj.get(*key)
-            .and_then(|v| v.as_i64())
-            .map(|n| n > 0)
-            .unwrap_or(false)
-    });
-    if !has_limit {
-        let limit = obj
-            .get("n_predict")
-            .and_then(|v| v.as_i64())
-            .filter(|n| *n > 0)
-            .unwrap_or(DEFAULT_MAX_TOKENS);
-        obj.insert("max_tokens".to_string(), serde_json::json!(limit));
     }
 
     if !obj.contains_key("stream_options") {
@@ -645,7 +628,7 @@ mod tests {
         );
         assert!(normalize_chat_request(&mut body));
         let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(value["max_tokens"], DEFAULT_MAX_TOKENS);
+        assert!(value.get("max_tokens").is_none(), "不应自动设置 max_tokens");
         assert_eq!(value["stream_options"]["include_usage"], true);
         for key in [
             "return_progress",
@@ -771,6 +754,9 @@ mod tests {
         let app = resp.text().await.unwrap();
         assert!(app.contains("/v1/chat/completions") || app.contains("./v1/chat/completions"));
         assert!(app.contains("Prefill") && app.contains("Decode"));
+        assert!(app.contains("temperature: 0"), "测试页应固定 greedy 采样，避免投机解码长时间不接收 token");
+        assert!(app.contains("reasoning-effort"), "测试页应提供思考强度设置");
+        assert!(app.contains("renderLiveStats"), "测试页应实时更新 decode 速度");
 
         // 2) 未知路径与已删除的 llama.cpp 接口 -> 404 JSON
         for path in ["/chat/abc", "/missing.js", "/props", "/tools"] {

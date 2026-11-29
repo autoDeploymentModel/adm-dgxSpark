@@ -88,13 +88,21 @@
       user-select: none;
     }
 
+    /* 日志区域恢复鼠标选择/复制（body 全局禁用了选中） */
+    #log-content,
+    #zd-log {
+      user-select: text;
+      -webkit-user-select: text;
+      cursor: text;
+    }
+
     #app {
       display: flex;
       flex-direction: column;
       height: 100vh;
     }
 
-    #view-root {
+    #view-root, #test-view-root {
       flex: 1;
       width: 100%;
       overflow: hidden;
@@ -103,7 +111,7 @@
       background: var(--c-bg);
     }
 
-    #view-root.hidden { display: none; }
+    #view-root.hidden, #test-view-root.hidden { display: none; }
 
     #hardware-bar {
       display: flex;
@@ -262,6 +270,7 @@
 <body>
   <div id="app">
     <div id="view-root"></div>
+    <div id="test-view-root" class="hidden"></div>
     <div id="hardware-bar">
       <div id="home-btn" class="nav-btn" onclick="location.hash='#/list'">
         <span class="btn-icon">&#8962;</span>
@@ -437,12 +446,27 @@
 
     let currentView = null;
     let renderSeq = 0;
+    let testView = null;
+    let testMounted = false;
+
+    const viewRoot = document.getElementById("view-root");
+    const testRoot = document.getElementById("test-view-root");
+
+    function showTestRoot() {
+      viewRoot.classList.add("hidden");
+      testRoot.classList.remove("hidden");
+    }
+
+    function showPageRoot() {
+      testRoot.classList.add("hidden");
+      viewRoot.classList.remove("hidden");
+    }
 
     // 卸载旧视图并展示 loading 动画（仅在模块加载超过阈值时调用）
     function showViewLoading() {
-      if (currentView && currentView.unmount) { try { currentView.unmount(); } catch (_) {} }
+      if (currentView && currentView !== testView && currentView.unmount) { try { currentView.unmount(); } catch (_) {} }
       currentView = null;
-      document.getElementById("view-root").innerHTML =
+      viewRoot.innerHTML =
         '<div class="view-loading"><div class="view-loading-spinner"></div><div class="view-loading-text">' + t("页面加载中...") + '</div></div>';
     }
 
@@ -467,6 +491,22 @@
       const route = routes[path] || routes["/list"];
       setActiveNav(route.nav);
 
+      // 测试页常驻：离开时只隐藏，不销毁 iframe，保证流式对话不中断
+      if (path === "/test" && testMounted && testView) {
+        if (currentView && currentView !== testView && currentView.unmount) {
+          try { currentView.unmount(); } catch (_) {}
+        }
+        currentView = testView;
+        showTestRoot();
+        viewRoot.innerHTML = "";
+        if (testView.resume) {
+          try { await testView.resume(); } catch (e) { console.warn("[index] 恢复测试页失败:", e); }
+        }
+        return;
+      }
+
+      if (path !== "/test") showPageRoot();
+
       // 先异步加载模块（已缓存时瞬时完成），旧视图保持显示避免黑屏闪烁；
       // 超过 120ms 未就绪才切换为 loading 动画
       const loadingTimer = setTimeout(function() {
@@ -483,14 +523,16 @@
       clearTimeout(loadingTimer);
       if (seq !== renderSeq) return; // 加载期间路由已切换，本次渲染作废
 
-      const root = document.getElementById("view-root");
-      if (currentView && currentView.unmount) currentView.unmount();
+      const root = path === "/test" ? testRoot : viewRoot;
+      if (currentView && currentView !== testView && currentView.unmount) currentView.unmount();
       currentView = null;
       root.innerHTML = "";
 
       if (loadErr) {
         console.error("[index] 加载视图失败:", loadErr);
-        root.innerHTML = '<div style="padding:40px;color:#ff6b6b;">' + t("页面加载失败: ") + loadErr + '</div>';
+        if (path === "/test") showPageRoot();
+        const errorRoot = path === "/test" ? viewRoot : root;
+        errorRoot.innerHTML = '<div style="padding:40px;color:#ff6b6b;">' + t("页面加载失败: ") + loadErr + '</div>';
         return;
       }
 
@@ -499,10 +541,18 @@
         currentView = view;
         console.log("[index] 加载视图模块:", path);
         view.mount(root, params);
+        if (path === "/test") {
+          testView = view;
+          testMounted = true;
+          viewRoot.innerHTML = "";
+          showTestRoot();
+        }
         console.log("[index] 视图已挂载:", path);
       } catch (e) {
         console.error("[index] 挂载视图失败:", e);
-        root.innerHTML = '<div style="padding:40px;color:#ff6b6b;">' + t("页面加载失败: ") + e + '</div>';
+        if (path === "/test") showPageRoot();
+        const errorRoot = path === "/test" ? viewRoot : root;
+        errorRoot.innerHTML = '<div style="padding:40px;color:#ff6b6b;">' + t("页面加载失败: ") + e + '</div>';
       }
     }
 

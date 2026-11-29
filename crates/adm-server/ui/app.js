@@ -6,11 +6,11 @@ const ui = {
   prompt: $("prompt"),
   send: $("send"),
   stop: $("stop"),
-  model: $("model-select"),
+  modelName: $("model-name"),
   modelStatus: $("model-status"),
   topStatus: $("top-status"),
   title: $("chat-title"),
-  maxTokens: $("max-tokens"),
+  reasoningEffort: $("reasoning-effort"),
   error: $("error"),
   errorText: $("error-text"),
   retry: $("retry"),
@@ -68,17 +68,17 @@ async function fetchJsonWithTimeout(url, init = {}, ms = 8000) {
 async function loadModels() {
   clearError();
   setModelStatus("", "连接中…");
-  ui.model.replaceChildren(new Option("加载中…", ""));
+  ui.modelName.textContent = "加载中…";
   try {
     const body = await fetchJsonWithTimeout("./v1/models", { cache: "no-store" });
     state.models = (body?.data || []).map((item) => item.id).filter(Boolean);
     if (!state.models.length) throw new Error("模型列表为空，请确认模型已启动");
-    ui.model.replaceChildren(...state.models.map((id) => new Option(id, id)));
+    ui.modelName.textContent = state.models[0];
     setModelStatus("ok", `${state.models.length} 个模型可用`);
     ui.send.disabled = state.busy;
   } catch (error) {
     state.models = [];
-    ui.model.replaceChildren(new Option("无可用模型", ""));
+    ui.modelName.textContent = "无可用模型";
     setModelStatus("err", "连接失败");
     ui.send.disabled = true;
     const message = error.name === "AbortError" ? "模型连接超时（8 秒）" : error.message;
@@ -153,10 +153,9 @@ function renderStats(parent, values) {
 
 function updateBusy(busy) {
   state.busy = busy;
-  ui.send.disabled = busy || !ui.model.value;
+  ui.send.disabled = busy || !state.models.length;
   ui.stop.hidden = !busy;
-  ui.model.disabled = busy;
-  ui.maxTokens.disabled = busy;
+  ui.reasoningEffort.disabled = busy;
   ui.topStatus.textContent = busy ? "生成中…" : "";
 }
 
@@ -205,7 +204,30 @@ async function streamChat(res, handle, startedAt) {
   let lastAt = null;
   let chunks = 0;
   let done = false;
+  let lastStatsAt = 0;
   buffer = "";
+
+  const renderLiveStats = () => {
+    if (firstAt == null) return;
+    const now = performance.now();
+    if (now - lastStatsAt < 100) return;
+    lastStatsAt = now;
+    const timings = serverTimings || {};
+    const promptTokens = timings.prompt_n ?? usage?.prompt_tokens ?? 0;
+    const completionTokens = timings.predicted_n ?? usage?.completion_tokens ?? chunks;
+    const promptMs = timings.prompt_ms ?? (firstAt - startedAt);
+    const decodeMs = timings.predicted_ms ?? (now - firstAt);
+    const prefill = promptTokens > 0 && promptMs > 0 ? promptTokens / (promptMs / 1000) : null;
+    const decode = completionTokens > 1 && decodeMs > 0 ? completionTokens / (decodeMs / 1000) : null;
+    renderStats(handle.stats, {
+      prefill,
+      decode,
+      promptTokens,
+      completionTokens,
+      totalMs: Math.max(now - startedAt, promptMs + decodeMs),
+      estimated: !serverTimings,
+    });
+  };
 
   const consume = (record) => {
     const data = record
@@ -228,11 +250,7 @@ async function streamChat(res, handle, startedAt) {
       throw new Error(payload.error.message || payload.error.code || "模型返回错误");
     }
     if (payload?.usage) usage = payload.usage;
-    if (payload?.timings) {
-      if (payload.timings.prompt_n !== undefined || !payload.choices?.length) {
-        serverTimings = payload.timings;
-      }
-    }
+    if (payload?.timings) serverTimings = payload.timings;
     const delta = payload?.choices?.[0]?.delta || {};
     const content = typeof delta.content === "string" ? delta.content : "";
     const reasoning = typeof delta.reasoning === "string"
@@ -247,9 +265,12 @@ async function streamChat(res, handle, startedAt) {
       handle.content.textContent = assistantText || "正在思考…";
       handle.content.classList.toggle("placeholder", !assistantText);
       if (reasoningText) {
+        const wasHidden = handle.reasoning.hidden;
         handle.reasoning.hidden = false;
+        if (wasHidden) handle.reasoning.open = true;
         handle.reasoningText.textContent = reasoningText;
       }
+      renderLiveStats();
       scrollToBottom();
     }
   };
@@ -289,10 +310,9 @@ async function streamChat(res, handle, startedAt) {
 
 async function sendMessage() {
   const text = ui.prompt.value.trim();
-  if (!text || state.busy || !ui.model.value) return;
+  if (!text || state.busy || !state.models.length) return;
   clearError();
-  const model = ui.model.value;
-  const maxTokens = Math.max(1, Math.min(32768, Number(ui.maxTokens.value) || 1024));
+  const model = state.models[0];
 
   state.messages.push({ role: "user", content: text });
   const user = createMessage("user");
@@ -317,8 +337,8 @@ async function sendMessage() {
         model,
         messages: state.messages.map(({ role, content }) => ({ role, content })),
         stream: true,
-        max_tokens: maxTokens,
-        temperature: 0.7,
+        temperature: 0,
+        chat_template_kwargs: { reasoning_effort: ui.reasoningEffort.value },
       }),
       signal: controller.signal,
     });
@@ -365,7 +385,6 @@ ui.retry.addEventListener("click", () => {
   if (!state.models.length) loadModels();
   else ui.prompt.focus();
 });
-ui.model.addEventListener("change", resetChat);
 ui.send.addEventListener("click", (event) => {
   event.preventDefault();
   sendMessage();

@@ -592,7 +592,8 @@ function zdLog(line) {
   if (!el) return;
   if (el.textContent === _t("点击「开始一键部署」后在此显示运行日志")) el.textContent = "";
   zdLogText += line + "\n";
-  el.textContent = zdLogText;
+  // 追加文本节点而非整体重写：部署中持续出日志时不会打断用户鼠标拖选/复制
+  el.appendChild(document.createTextNode(line + "\n"));
   el.scrollTop = el.scrollHeight;
 }
 
@@ -1141,6 +1142,8 @@ let logLiveTimer = null;
 let logLiveUnsub = null;
 let logPollBusy = false;
 let logReadSeq = 0;
+let logPendingRefresh = false;
+let logSelectionListening = false;
 // 用户手动选了历史日期后不再自动跳回最新一天；重新进入日志面板时恢复自动跟随
 let logDatePinned = false;
 // 服务端最新日志日期（按服务端本地日期；远程客户端时区不同也能正确跟随）
@@ -1166,6 +1169,11 @@ function stopLogPolling() {
 function stopLogWatch() {
   stopLogPolling();
   if (logLiveUnsub) { logLiveUnsub(); logLiveUnsub = null; }
+  if (logSelectionListening) {
+    document.removeEventListener("selectionchange", onLogSelectionChange);
+    logSelectionListening = false;
+  }
+  logPendingRefresh = false;
 }
 
 // 面板激活：起轮询；model-log 订阅已存在则复用，离开由 stopLogWatch 统一退订
@@ -1175,6 +1183,10 @@ function startLogWatch() {
   logPollTimer = setInterval(pollLogsOnce, LOG_POLL_MS);
   if (!logLiveUnsub && typeof window.__adm_listen_isolated === "function") {
     logLiveUnsub = window.__adm_listen_isolated("model-log", onModelLogEvent);
+  }
+  if (!logSelectionListening) {
+    document.addEventListener("selectionchange", onLogSelectionChange);
+    logSelectionListening = true;
   }
 }
 
@@ -1251,21 +1263,46 @@ async function loadLogDates(isPoll) {
   }
 }
 
+// 用户正在日志区拖选/复制时暂停轮询重绘：textContent 整体重写会清掉选区
+function logSelectionActive(pre) {
+  const sel = window.getSelection && window.getSelection();
+  if (!sel || sel.isCollapsed || sel.rangeCount === 0) return false;
+  return pre.contains(sel.anchorNode) || pre.contains(sel.focusNode);
+}
+
+function onLogSelectionChange() {
+  if (!logPendingRefresh || !logsPanelActive()) return;
+  const pre = document.getElementById("log-content");
+  if (!pre || logSelectionActive(pre)) return;
+  logPendingRefresh = false;
+  const sel = document.getElementById("log-date-select");
+  const date = sel ? sel.value : "";
+  if (date) loadLogContent(date, true);
+}
+
 async function loadLogContent(date, isPoll) {
   const pre = document.getElementById("log-content");
   if (!pre) return;
   const seq = ++logReadSeq;
-  if (!isPoll) pre.textContent = _t("加载中...");
+  if (!isPoll) {
+    logPendingRefresh = false;
+    pre.textContent = _t("加载中...");
+  }
   try {
     const content = await invoke()("read_log", { date: date });
     // 并发读取（事件触发 + 轮询/手动刷新）只保留最新一次结果，避免旧内容覆盖新内容
     if (seq !== logReadSeq) return;
     const text = content || _t("暂无日志");
-    // 轮询时内容未变不重绘（避免闪烁/打断滚动）；手动加载总是刷新
+    // 轮询时内容未变不重绘（避免闪烁/打断滚动）；用户有选区时也不重绘（保住鼠标复制）；手动加载总是刷新
     if (isPoll && pre.textContent === text) return;
+    if (isPoll && logSelectionActive(pre)) {
+      logPendingRefresh = true;
+      return;
+    }
     // 跟踪是否接近底部：轮询仅在用户停留底部时自动跟随，上翻查看历史不被打断
     const nearBottom = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 40;
     pre.textContent = text;
+    logPendingRefresh = false;
     if (!isPoll || nearBottom) pre.scrollTop = pre.scrollHeight;
   } catch (e) {
     if (seq === logReadSeq && !isPoll) pre.textContent = _t("加载失败: ") + e;

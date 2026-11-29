@@ -48,7 +48,7 @@ button:disabled { cursor: not-allowed; opacity: .45; }
 .new-chat:hover { border-color: var(--accent); background: #242a35; }
 .model-block { padding: 12px; border: 1px solid var(--border); border-radius: 10px; background: #13161c; }
 .field-label { margin-bottom: 7px; color: var(--muted); font-size: 11px; }
-#model-select { width: 100%; padding: 7px 8px; border: 1px solid var(--border); border-radius: 7px; background: var(--panel-2); color: var(--text); }
+.model-name { color: var(--text); font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; user-select: text; }
 .status { display: flex; align-items: center; gap: 6px; margin-top: 9px; color: var(--muted); font-size: 11px; }
 .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--faint); }
 .status.ok .dot { background: var(--ok); }
@@ -96,8 +96,8 @@ button:disabled { cursor: not-allowed; opacity: .45; }
 #prompt { display: block; width: 100%; max-height: 180px; resize: none; border: 0; outline: 0; background: transparent; color: var(--text); line-height: 1.6; }
 #prompt::placeholder { color: var(--faint); }
 .composer-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; margin-top: 9px; }
-.token-label { display: flex; align-items: center; gap: 6px; margin-right: auto; color: var(--faint); font-size: 11px; }
-.token-label input { width: 76px; padding: 4px 6px; border: 1px solid var(--border); border-radius: 6px; background: #13161c; color: var(--muted); }
+.effort-label { display: flex; align-items: center; gap: 6px; margin-right: auto; color: var(--faint); font-size: 11px; }
+.effort-label select { padding: 4px 6px; border: 1px solid var(--border); border-radius: 6px; background: #13161c; color: var(--muted); }
 .send, .stop { padding: 7px 15px; border: 0; border-radius: 8px; }
 .send { background: var(--accent); color: white; }
 .send:hover:not(:disabled) { background: var(--accent-2); }

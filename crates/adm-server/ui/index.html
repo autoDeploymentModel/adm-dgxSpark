@@ -18,7 +18,7 @@
       <button id="new-chat" class="new-chat" type="button">＋ 新对话</button>
       <div class="model-block">
         <div class="field-label">当前模型</div>
-        <select id="model-select" aria-label="选择模型"></select>
+        <div id="model-name" class="model-name" aria-live="polite">加载中…</div>
         <div id="model-status" class="status"><span class="dot"></span>连接中…</div>
       </div>
       <div class="sidebar-footer">OpenAI 兼容 · 同源代理</div>
@@ -46,14 +46,18 @@
       <form id="composer" class="composer">
         <textarea id="prompt" rows="1" placeholder="输入消息，Enter 发送，Shift+Enter 换行" required></textarea>
         <div class="composer-actions">
-          <label class="token-label" for="max-tokens">最大输出
-            <input id="max-tokens" type="number" min="1" max="32768" value="1024">
+          <label class="effort-label" for="reasoning-effort">思考强度
+            <select id="reasoning-effort">
+              <option value="low">低</option>
+              <option value="medium" selected>中</option>
+              <option value="high">高</option>
+            </select>
           </label>
           <button id="stop" class="stop" type="button" hidden>停止</button>
           <button id="send" class="send" type="submit">发送</button>
         </div>
       </form>
-      <div class="hint">速度由服务端 SSE timings 统计；无 timings 时使用浏览器估算。</div>
+      <div class="hint">思考过程实时显示；decode 速度随 SSE timings 实时更新，无 timings 时使用浏览器估算。</div>
     </main>
   </div>
   <script type="module" src="./app.js"></script>
