@@ -38,7 +38,7 @@ scripts/docker/     ComfyUI/镜像构建脚本（不参与编译）
 - `POST /api/rpc/<cmd>`：38 个命令，参数 camelCase，返回 `{ok:true,data}` / `{ok:false,code,error}`（400/401/404/409/499/500）。
 - `GET /api/events?topics=a,b`：SSE；缺省不含 `model-log`（需显式订阅）；心跳 15s。
 - 鉴权：默认强制 token（`<data>/token`，首启生成）；浏览器登录换 HttpOnly cookie，CLI 用 `Authorization: Bearer`。
-- Host 白名单（防 DNS rebinding）、登录失败 5 次/IP 限速 10s。
+- 登录失败限速：同 IP 连续 5 次失败后 10s 内拒绝；Host 不做白名单校验（任意域名/IP 均可访问）。
 - 静态：未登录 `GET /` 返回服务端内嵌登录页；登录后才下发 SPA。
 - 内置测试页：`/test-ui/*` 与根路径 `/props`、`/v1/*` 同源挂载（`crates/adm-server/src/test_ui.rs`），代理到运行中模型端口。
 

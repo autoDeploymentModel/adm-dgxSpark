@@ -1,4 +1,4 @@
-//! 鉴权：token 登录 → HttpOnly 会话 cookie；Host/Origin 白名单；失败限速。
+//! 鉴权：token 登录 → HttpOnly 会话 cookie；失败限速。
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -31,7 +31,6 @@ pub struct Auth {
     sessions: Mutex<HashMap<String, u64>>,
     /// IP → (连续失败次数, 最后一次失败时间)
     fails: Mutex<HashMap<String, (u32, Instant)>>,
-    allow: Vec<String>,
 }
 
 impl Auth {
@@ -55,13 +54,6 @@ impl Auth {
 
         let sessions = load_sessions(&sessions_path);
 
-        let mut allow = vec!["127.0.0.1".to_string(), "localhost".to_string(), "::1".to_string()];
-        allow.extend(crate::local_ipv4s());
-        if opts.host != "0.0.0.0" && opts.host != "::" {
-            allow.push(opts.host.clone());
-        }
-        allow.extend(opts.allow_hosts.iter().cloned());
-
         Ok(Self {
             no_auth: opts.no_auth,
             token,
@@ -69,7 +61,6 @@ impl Auth {
             sessions_path,
             sessions: Mutex::new(sessions),
             fails: Mutex::new(HashMap::new()),
-            allow,
         })
     }
 
@@ -79,23 +70,6 @@ impl Auth {
 
     pub fn token_path(&self) -> &Path {
         &self.token_path
-    }
-
-    /// Host 头白名单（防 DNS rebinding）。host 形如 `host:port` 或 `[::1]:port`。
-    ///
-    /// IP 字面量一律放行：公网/直连 IP 不经域名解析就到本机，rebinding 攻击必须借助域名才会被浏览器送往回环地址。
-    pub fn host_allowed(&self, host: Option<&str>) -> bool {
-        let Some(raw) = host else { return true };
-        let h = raw.trim();
-        let host_only = if let Some(rest) = h.strip_prefix('[') {
-            rest.split(']').next().unwrap_or(rest)
-        } else {
-            h.rsplit_once(':').map(|(a, _)| a).unwrap_or(h)
-        };
-        if host_only.parse::<std::net::IpAddr>().is_ok() {
-            return true;
-        }
-        self.allow.iter().any(|a| a.eq_ignore_ascii_case(host_only))
     }
 
     pub fn session_valid(&self, headers: &HeaderMap) -> bool {
@@ -231,20 +205,12 @@ pub async fn session_info() -> Response {
     Json(json!({"ok": true, "data": {"authed": true}})).into_response()
 }
 
-/// 受保护路由中间件：Host 白名单 + 会话校验（`--no-auth` 时跳过鉴权）
+/// 受保护路由中间件：会话校验（`--no-auth` 时跳过鉴权）
 pub async fn require(
     State(srv): State<Arc<AppSrv>>,
     req: Request,
     next: Next,
 ) -> Response {
-    let host = req.headers().get(header::HOST).and_then(|v| v.to_str().ok());
-    if !srv.auth.host_allowed(host) {
-        return (
-            StatusCode::MISDIRECTED_REQUEST,
-            Json(json!({"ok": false, "code": "bad_host", "error": "Host 不在白名单内"})),
-        )
-            .into_response();
-    }
     if srv.auth.no_auth || srv.auth.session_valid(req.headers()) || srv.auth.bearer_valid(req.headers()) {
         return next.run(req).await;
     }
@@ -323,44 +289,3 @@ fn persist_sessions(path: &Path, sessions: &HashMap<String, u64>) {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn auth_with(allow: &[&str]) -> Auth {
-        Auth {
-            no_auth: false,
-            token: "t".into(),
-            token_path: PathBuf::new(),
-            sessions_path: PathBuf::new(),
-            sessions: Mutex::new(HashMap::new()),
-            fails: Mutex::new(HashMap::new()),
-            allow: allow.iter().map(|s| s.to_string()).collect(),
-        }
-    }
-
-    #[test]
-    fn host_allowed_accepts_ip_literals_any_port() {
-        let a = auth_with(&["127.0.0.1", "localhost"]);
-        assert!(a.host_allowed(Some("8.8.8.8:7788")));
-        assert!(a.host_allowed(Some("8.8.8.8")));
-        assert!(a.host_allowed(Some("[2001:db8::1]:7788")));
-        assert!(a.host_allowed(Some("127.0.0.1:7788")));
-    }
-
-    #[test]
-    fn host_allowed_rejects_unknown_domains() {
-        let a = auth_with(&["127.0.0.1", "localhost"]);
-        assert!(a.host_allowed(Some("localhost:7788")));
-        assert!(!a.host_allowed(Some("evil.example.com")));
-        assert!(!a.host_allowed(Some("evil.example.com:7788")));
-        assert!(a.host_allowed(None));
-    }
-
-    #[test]
-    fn host_allowed_honors_allow_list_domains() {
-        let a = auth_with(&["adm.example.com"]);
-        assert!(a.host_allowed(Some("adm.example.com:443")));
-        assert!(a.host_allowed(Some("ADM.example.com")));
-    }
-}

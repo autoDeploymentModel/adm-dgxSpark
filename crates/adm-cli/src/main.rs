@@ -67,9 +67,6 @@ struct ServeArgs {
     /// 关闭鉴权（仅限隔离内网）
     #[arg(long)]
     no_auth: bool,
-    /// 追加 Host 白名单（反代/自定义域名场景）
-    #[arg(long = "allow-host")]
-    allow_hosts: Vec<String>,
     /// 启动后尝试打开浏览器
     #[arg(long)]
     open: bool,
@@ -86,7 +83,6 @@ impl Default for ServeArgs {
             web_dir: None,
             token: None,
             no_auth: false,
-            allow_hosts: Vec::new(),
             open: false,
             no_auto_permission: false,
         }
@@ -224,7 +220,6 @@ async fn serve(args: ServeArgs) -> i32 {
         web_dir: args.web_dir,
         token: args.token,
         no_auth: args.no_auth,
-        allow_hosts: args.allow_hosts,
         open_browser: args.open,
     };
     match adm_server::serve(opts).await {

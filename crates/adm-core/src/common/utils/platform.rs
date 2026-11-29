@@ -322,7 +322,7 @@ pub fn kill_process_by_name(name: &str) {
         .spawn();
 }
 
-/// 本机全部 IPv4 地址（含多网卡 / DGX 直连口），用于 Host 白名单与启动横幅。
+/// 本机全部 IPv4 地址（含多网卡 / DGX 直连口），用于启动横幅打印可访问地址。
 /// 取不到网卡信息时退回「默认出口地址」探测。
 pub fn local_ipv4s() -> Vec<String> {
     let mut out: Vec<String> = Vec::new();

@@ -3,6 +3,7 @@ name = "adm-cli"
 version.workspace = true
 edition.workspace = true
 description = "ADM-BE command line"
+license.workspace = true
 
 [[bin]]
 name = "adm-dgxSpark"

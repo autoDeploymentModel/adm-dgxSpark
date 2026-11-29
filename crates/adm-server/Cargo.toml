@@ -3,6 +3,7 @@ name = "adm-server"
 version.workspace = true
 edition.workspace = true
 description = "ADM-BE HTTP server (RPC + SSE + static web console)"
+license.workspace = true
 
 [dependencies]
 adm-core = { path = "../adm-core" }

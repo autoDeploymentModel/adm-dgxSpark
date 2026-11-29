@@ -20,7 +20,6 @@ pub struct ServeOptions {
     pub web_dir: Option<PathBuf>,
     pub token: Option<String>,
     pub no_auth: bool,
-    pub allow_hosts: Vec<String>,
     pub open_browser: bool,
 }
 
@@ -153,7 +152,7 @@ fn write_pid(path: &std::path::Path, addr: Option<std::net::SocketAddr>) {
 }
 
 fn local_ipv4s() -> Vec<String> {
-    // 多网卡（含 DGX 直连口）都要进 Host 白名单，否则从直连 IP 访问会被 421
+    // 多网卡（含 DGX 直连口）用于启动横幅打印可访问地址
     adm_core::common::utils::platform::local_ipv4s()
 }
 

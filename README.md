@@ -54,7 +54,7 @@ ADM-BE 是面向 **DGX Spark（GB10 / sm_121）** 的本地大模型部署工具
 - **内置测试台** — 内嵌 llama-ui 静态页面，经同源代理到运行中的模型，直接测对话并查看 prefill / decode 速度（代理合成 llama.cpp 风格 `timings`）。
 - **启动即预热** — 就绪信号命中后自动跑一组长短请求，把首轮 JIT 前移，消除「启动后第一轮卡顿」。
 - **统一日志** — 模型 / 容器输出按 `[时间] [级别] [标签] 内容` 落盘，设置页可按时读取、导出、清除。
-- **安全默认** — 首启生成访问 token，浏览器登录换 HttpOnly cookie，CLI 走 `Authorization: Bearer`；Host 白名单防 DNS rebinding；登录失败按 IP 限速。
+- **安全默认** — 首启生成访问 token，浏览器登录换 HttpOnly cookie，CLI 走 `Authorization: Bearer`；登录失败按 IP 限速。
 - **健壮退出** — SIGINT / SIGTERM 时停止容器并清理进程树，不留残留。
 
 ## 支持的模型
@@ -153,8 +153,7 @@ sudo adm service install --print      # 只打印单元内容，不写文件
 
 ```
 adm [serve] [--host <ADDR>] [--port <PORT>] [--web-dir <DIR>]
-          [--token <TOKEN>] [--no-auth] [--allow-host <HOST>...]
-          [--open] [--no-auto-permission]
+          [--token <TOKEN>] [--no-auth] [--open] [--no-auto-permission]
 adm status [--json]                        运行态摘要（需服务已启动）
 adm model list [--json]                    列出本地模型
 adm model start <MODEL_ID> [--device <DEV>] 启动模型
