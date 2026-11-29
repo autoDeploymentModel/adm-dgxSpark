@@ -4,6 +4,7 @@ use crate::ctx::Ctx;
 use crate::common::*;
 use crate::common::config;
 use crate::common::utils::download::download_with_resume;
+use crate::common::utils::lossy_lines::LossyLines;
 use crate::bail;
 use crate::dbg_log;
 
@@ -3719,15 +3720,12 @@ async fn start_multi_node(
     crate::common::utils::logger::model_log(app, model_id, "INFO", "MODEL", &format!("[多机] {} 容器日志统一写入按日运行日志（设置 → 运行日志 / adm logs）", engine_display), "stdout");
 
     std::thread::spawn(move || {
-        use std::io::{BufRead, BufReader};
-
         let stdout_handle = if let Some(stdout) = child.stdout.take() {
             let app_c = app_clone.clone();
             let mid = model_id_clone.clone();
             Some(std::thread::spawn(move || {
-                let reader = BufReader::new(stdout);
                 let mut warmup_started = false;
-                for line in reader.lines().map_while(Result::ok) {
+                for line in LossyLines::from_read(stdout) {
                     crate::common::utils::logger::model_log(&app_c, &mid, "INFO", engine_tag, &line, "stdout");
                     let ready = if is_sglang {
                         line.contains("The server is fired up and ready to roll!")
@@ -3761,8 +3759,7 @@ async fn start_multi_node(
             let app_c = app_clone2.clone();
             let mid = model_id_clone2.clone();
             Some(std::thread::spawn(move || {
-                let reader = BufReader::new(stderr);
-                for line in reader.lines().map_while(Result::ok) {
+                for line in LossyLines::from_read(stderr) {
                     crate::common::utils::logger::model_log(&app_c, &mid, "WARN", engine_tag, &line, "stderr");
                 }
             }))
@@ -4296,14 +4293,11 @@ async fn start_comfyui_docker(
     let model_id_clone2 = model_id.to_string();
 
     std::thread::spawn(move || {
-        use std::io::{BufRead, BufReader};
-
         let stdout_handle = if let Some(stdout) = child.stdout.take() {
             let app_c = app_clone.clone();
             let mid = model_id_clone.clone();
             Some(std::thread::spawn(move || {
-                let reader = BufReader::new(stdout);
-                for line in reader.lines().map_while(Result::ok) {
+                for line in LossyLines::from_read(stdout) {
                     crate::common::utils::logger::model_log(&app_c, &mid, "INFO", "ComfyUI", &line, "stdout");
                 }
             }))
@@ -4315,8 +4309,7 @@ async fn start_comfyui_docker(
             let app_c = app_clone.clone();
             let mid = model_id_clone.clone();
             Some(std::thread::spawn(move || {
-                let reader = BufReader::new(stderr);
-                for line in reader.lines().map_while(Result::ok) {
+                for line in LossyLines::from_read(stderr) {
                     crate::common::utils::logger::model_log(&app_c, &mid, "WARN", "ComfyUI", &line, "stderr");
                 }
             }))
@@ -4684,16 +4677,13 @@ async fn start_vllm_docker(
     let model_id_clone2 = model_id.to_string();
 
     std::thread::spawn(move || {
-        use std::io::{BufRead, BufReader};
-
         let stdout_handle = if let Some(stdout) = child.stdout.take() {
             let app_c = app_clone.clone();
             let mid = model_id_clone.clone();
             let warmup_enabled = engine_command.is_empty();
             Some(std::thread::spawn(move || {
-                let reader = BufReader::new(stdout);
                 let mut warmup_started = false;
-                for line in reader.lines().map_while(Result::ok) {
+                for line in LossyLines::from_read(stdout) {
                     crate::common::utils::logger::model_log(&app_c, &mid, "INFO", "vLLM", &line, "stdout");
                     // 推理引擎就绪信号（vLLM 内置标志 + 模型清单 engine_ready_patterns）
                     if ready_patterns.iter().any(|p| line.contains(p.as_str())) {
@@ -4719,8 +4709,7 @@ async fn start_vllm_docker(
             let app_c = app_clone.clone();
             let mid = model_id_clone.clone();
             Some(std::thread::spawn(move || {
-                let reader = BufReader::new(stderr);
-                for line in reader.lines().map_while(Result::ok) {
+                for line in LossyLines::from_read(stderr) {
                     crate::common::utils::logger::model_log(&app_c, &mid, "WARN", "vLLM", &line, "stderr");
                 }
             }))
@@ -5067,16 +5056,13 @@ async fn start_sglang_docker(
     let model_id_clone2 = model_id.to_string();
 
     std::thread::spawn(move || {
-        use std::io::{BufRead, BufReader};
-
         let stdout_handle = if let Some(stdout) = child.stdout.take() {
             let app_c = app_clone.clone();
             let mid = model_id_clone.clone();
             let warmup_enabled = engine_command.is_empty();
             Some(std::thread::spawn(move || {
-                let reader = BufReader::new(stdout);
                 let mut warmup_started = false;
-                for line in reader.lines().map_while(Result::ok) {
+                for line in LossyLines::from_read(stdout) {
                     crate::common::utils::logger::model_log(&app_c, &mid, "INFO", "SGLang", &line, "stdout");
                     // 就绪信号：SGLang LLM 官方标志（uvicorn 启动行早于完全就绪，不作为就绪条件），
                     // 以及模型清单 engine_ready_patterns 追加的自定义标志
@@ -5103,8 +5089,7 @@ async fn start_sglang_docker(
             let app_c = app_clone.clone();
             let mid = model_id_clone.clone();
             Some(std::thread::spawn(move || {
-                let reader = BufReader::new(stderr);
-                for line in reader.lines().map_while(Result::ok) {
+                for line in LossyLines::from_read(stderr) {
                     crate::common::utils::logger::model_log(&app_c, &mid, "WARN", "SGLang", &line, "stderr");
                 }
             }))

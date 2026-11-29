@@ -94,7 +94,6 @@ const template = `
   <div id="test-chat-pane">
     <div class="test-chat-toolbar">
       <button class="test-chat-btn" id="test-chat-reload">${_t("刷新")}</button>
-      <button class="test-chat-btn" id="test-chat-open">${_t("在浏览器中打开")}</button>
     </div>
     <iframe id="test-chat-frame" allow="clipboard-read; clipboard-write; microphone"></iframe>
     <div id="test-chat-hint"></div>
@@ -107,8 +106,6 @@ const S = () => window.__adm_state;
 
 // 已加载到 iframe 的模型 id（相同模型不重复重载）
 let framedModelId = null;
-// 缓存测试页地址（“在浏览器中打开”用）
-let chatFrameUrl = "";
 // 加载序号：模型快速启停时丢弃过期的异步结果，避免旧请求覆盖新状态
 let loadSeq = 0;
 // iframe 导航看门狗：迟迟不触发 load 时给出可见原因，而不是永远停在“加载中”
@@ -189,8 +186,7 @@ function chatEls() {
   return {
     frame: document.getElementById("test-chat-frame"),
     hint: document.getElementById("test-chat-hint"),
-    reload: document.getElementById("test-chat-reload"),
-    open: document.getElementById("test-chat-open")
+    reload: document.getElementById("test-chat-reload")
   };
 }
 
@@ -224,7 +220,6 @@ async function loadChatFrame() {
   var runningModel = (st.modelList || []).find(function(m) { return m.model_id === modelId; });
   if (runningModel && runningModel.support_video) {
     framedModelId = null;
-    chatFrameUrl = "";
     els.frame.removeAttribute("src");
     els.frame.style.display = "none";
     showHint(els, _t("当前模型为音视频生成模型，请通过视频生成 API 调用：") +
@@ -246,7 +241,6 @@ async function loadChatFrame() {
     if (!(await proxyReady(els, seq))) return;
     // 同源挂载（spec D4）：端口来自服务端，主机名取当前页面
     var url = location.origin + "/test-ui/";
-    chatFrameUrl = url;
     framedModelId = modelId;
     els.frame.onload = function() {
       if (seq !== loadSeq) return;
@@ -259,7 +253,7 @@ async function loadChatFrame() {
     loadWatchTimer = setTimeout(function() {
       loadWatchTimer = 0;
       if (seq !== loadSeq) return;
-      showHint(els, _t("测试页面加载超时，请点「刷新」重试，或点「在浏览器中打开」直接访问：") + chatFrameUrl);
+      showHint(els, _t("测试页面加载超时，请点「刷新」重试"));
     }, 25000);
   } catch (e) {
     if (seq !== loadSeq) return;
@@ -274,7 +268,6 @@ async function loadChatFrame() {
 function handleTauriEvent(type, payload) {
   if (type === "model-started" || type === "model-stopped") {
     framedModelId = null;
-    chatFrameUrl = "";
     if (type === "model-stopped") {
       // 解绑代理目标：/props 与 /v1/* 返回 503，避免指向已停止的端口
       invoke()("stop_test_ui").catch(function() {});
@@ -296,12 +289,6 @@ export default {
         loadChatFrame();
       });
     }
-    if (els.open) {
-      els.open.addEventListener("click", function() {
-        if (chatFrameUrl) window.openUrl(chatFrameUrl);
-      });
-    }
-
     await syncRunningState();
     loadChatFrame();
   },

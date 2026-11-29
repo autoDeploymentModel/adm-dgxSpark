@@ -436,12 +436,11 @@ const EN = {
   "请先在首页启动模型，启动后即可在此对话测试": "Start a model on the Home page first — you can chat with it here afterwards.",
   "测试页面加载中...": "Loading test page...",
   "测试页面加载失败: ": "Failed to load test page: ",
-  "在浏览器中打开": "Open in browser",
   "当前模型为音视频生成模型，请通过视频生成 API 调用：": "This is an audio-video generation model. Call the video generation API instead: ",
   "测试页代理未就绪": "Test page proxy is not ready",
   "请确认模型已完全启动后点「刷新」": "make sure the model is fully started, then click Refresh",
   "测试页代理未就绪: ": "Test page proxy is not ready: ",
-  "测试页面加载超时，请点「刷新」重试，或点「在浏览器中打开」直接访问：": "Timed out loading the test page. Click Refresh to retry, or Open in browser to visit: ",
+  "测试页面加载超时，请点「刷新」重试": "Timed out loading the test page. Click Refresh to retry.",
   "start_test_ui 10 秒未返回（服务端未响应）": "start_test_ui did not return within 10s (server not responding)",
 };
 
