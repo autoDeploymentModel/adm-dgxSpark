@@ -189,8 +189,6 @@ struct ComfyPullArgs {
 #[serde(rename_all = "camelCase", default)]
 struct StartTestUiArgs {
     port: Option<u16>,
-    model_id: Option<String>,
-    vision: Option<bool>,
 }
 
 // ===== 分发 =====
@@ -447,14 +445,7 @@ async fn route(srv: Arc<AppSrv>, cmd: String, body: Bytes) -> Response {
                 let port = a
                     .port
                     .or_else(|| ctx.running_port.lock().ok().and_then(|g| *g));
-                let model_id = a
-                    .model_id
-                    .or_else(|| ctx.running_model_id.lock().ok().and_then(|g| g.clone()));
-                Ok(Value::from(test_ui::start(
-                    port,
-                    model_id,
-                    a.vision.unwrap_or(false),
-                )))
+                Ok(Value::from(test_ui::start(port)))
             }
             Err(resp) => return resp,
         },

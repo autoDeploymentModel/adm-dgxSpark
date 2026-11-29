@@ -1,10 +1,9 @@
-//! 内置模型测试页：llama-ui 静态构建 + 同源反向代理。
+//! 内置模型测试页：原生 HTML/CSS/ESM 聊天页 + 同源 OpenAI 反向代理。
 //!
-//! - 静态资源：内嵌的 llama-ui 构建产物（`crates/adm-server/ui/`，前端 iframe 打开）
-//! - `/props`：按 llama.cpp 格式合成（vLLM / SGLang 无此接口）
-//! - `/v1/*`：流式透传到当前运行的模型端口（SSE 不缓冲），并合成 timings
+//! - 静态资源：`crates/adm-server/ui/`（index.html / style.css / app.js）
+//! - `/v1/*`：流式透传到当前运行的模型端口，并在 `[DONE]` 前合成 timings
 //!
-//! 与主服务同源（`/test-ui/`），避免远程访问时 127.0.0.1 指向客户端。
+//! 浏览器只访问主服务的 `/test-ui/`，模型端口无需对外开放。
 
 use axum::body::{Body, Bytes};
 use axum::http::{header, Request, Response, StatusCode};
@@ -13,19 +12,16 @@ use include_dir::{include_dir, Dir};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-/// 内嵌的 llama-ui 静态构建产物
+/// 内嵌的原生测试页资源
 static UI_DIR: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/ui");
 
 /// 代理请求体上限（chat 请求含图片 base64，放宽到 128MB）
 const PROXY_BODY_LIMIT: usize = 128 * 1024 * 1024;
 
-/// 代理目标：当前运行中的模型服务
+/// 代理目标：当前运行中的模型服务端口
 #[derive(Default, Clone)]
 struct ProxyTarget {
     port: Option<u16>,
-    model_id: Option<String>,
-    /// 模型是否支持图片输入（决定 /props 的 modalities.vision，否则 UI 禁止贴图）
-    vision: bool,
 }
 
 static TARGET: OnceLock<Arc<Mutex<ProxyTarget>>> = OnceLock::new();
@@ -46,23 +42,18 @@ pub fn set_ctx(ctx: Arc<adm_core::Ctx>) {
     let _ = CTX.set(ctx);
 }
 
-/// 解析代理目标：优先用前端绑定（可携带 vision），否则回落到服务端真实运行态。
+/// 解析代理目标：优先用前端绑定，否则回落到服务端真实运行态。
 /// 直接打开 `/test-ui/`、新标签页打开、其它标签页调用 `stop_test_ui` 后仍能工作。
-fn resolve_target() -> (Option<u16>, Option<String>, bool) {
-    let (port, model_id, vision) = {
+fn resolve_target() -> Option<u16> {
+    let port = {
         let t = target();
         let g = t.lock().unwrap_or_else(|e| e.into_inner());
-        (g.port, g.model_id.clone(), g.vision)
+        g.port
     };
     if port.is_some() {
-        return (port, model_id, vision);
+        return port;
     }
-    let Some(ctx) = CTX.get() else {
-        return (None, None, false);
-    };
-    let port = ctx.running_port.lock().ok().and_then(|g| *g);
-    let model_id = ctx.running_model_id.lock().ok().and_then(|g| g.clone());
-    (port, model_id, false)
+    CTX.get()?.running_port.lock().ok().and_then(|g| *g)
 }
 
 /// 本机回环 HTTP 客户端：不走系统代理、不设整体超时（长响应/流式对话）
@@ -77,14 +68,12 @@ fn http_client() -> &'static reqwest::Client {
     })
 }
 
-/// 挂载到主服务：`nest("/test-ui", test_ui::routes())`，根路径另挂 `/props`、`/v1/*` 别名
-/// （llama-ui 若使用绝对路径请求也能命中）。
+/// 挂载测试页与 `/v1/*` 代理；根路径 `/v1/*` 别名供绝对路径请求使用。
 pub fn routes<S>() -> axum::Router<S>
 where
     S: Clone + Send + Sync + 'static,
 {
     axum::Router::<S>::new()
-        .route("/props", axum::routing::any(handle_any))
         .route("/v1", axum::routing::any(handle_any))
         .route("/v1/{*rest}", axum::routing::any(handle_any))
         .route("/test-ui", axum::routing::any(handle_any))
@@ -99,26 +88,25 @@ pub fn set_main_port(port: u16) {
 }
 
 pub async fn handle_any(mut req: Request<Body>) -> Response<Body> {
-    // 同源挂载：把 /test-ui 前缀剥掉后再按 llama-ui 的路径分发
+    if req.uri().path() == "/test-ui" {
+        let location = match req.uri().query() {
+            Some(query) => format!("/test-ui/?{}", query),
+            None => "/test-ui/".to_string(),
+        };
+        return Response::builder()
+            .status(StatusCode::PERMANENT_REDIRECT)
+            .header(header::LOCATION, location)
+            .body(Body::empty())
+            .unwrap();
+    }
     let path = strip_prefix(req.uri(), "/test-ui");
     if path != req.uri().path() {
         if let Ok(uri) = format!("{}{}", path, req.uri().query().map(|q| format!("?{}", q)).unwrap_or_default()).parse::<axum::http::Uri>() {
             *req.uri_mut() = uri;
         }
     }
-    if path == "/props" {
-        return props_shim().await;
-    }
     if path == "/v1" || path.starts_with("/v1/") {
         return proxy_to_model(req).await;
-    }
-    // llama.cpp 专有接口（vLLM / SGLang 不存在）：明确 404，避免落入 SPA 回退返回 HTML，
-    // 让 llama-ui 走与直连一致的容错分支（工具面板置空、控制台仅一条告警）
-    if matches!(
-        path.as_str(),
-        "/tools" | "/slots" | "/cors-proxy" | "/health" | "/metrics" | "/models"
-    ) {
-        return json_error(StatusCode::NOT_FOUND, &format!("Not Found: {}", path));
     }
     static_file(&path)
 }
@@ -133,129 +121,10 @@ fn strip_prefix(uri: &axum::http::Uri, prefix: &str) -> String {
     }
 }
 
-// ===== /props：llama.cpp 兼容层 =====
-
-async fn props_shim() -> Response<Body> {
-    let (port, model_id, vision) = resolve_target();
-    let Some(port) = port else {
-        return json_error(StatusCode::SERVICE_UNAVAILABLE, "没有正在运行的模型");
-    };
-
-    let mut model = model_id.unwrap_or_else(|| "model".to_string());
-    let mut n_ctx: u64 = 32768;
-    // 模型端口可能「TCP 已接受但迟迟不响应」（权重加载中 / 事件循环卡住）：
-    // 限时探测，避免 /props 挂住导致 llama-ui 永久停在加载态
-    let probe = http_client()
-        .get(format!("http://127.0.0.1:{}/v1/models", port))
-        .send();
-    if let Ok(Ok(resp)) = tokio::time::timeout(Duration::from_secs(3), probe).await {
-        if let Ok(value) = resp.json::<serde_json::Value>().await {
-            if let Some(first) = value.get("data").and_then(|d| d.get(0)) {
-                if let Some(id) = first.get("id").and_then(|v| v.as_str()) {
-                    model = id.to_string();
-                }
-                if let Some(len) = first.get("max_model_len").and_then(|v| v.as_u64()) {
-                    n_ctx = len;
-                }
-            }
-        }
-    }
-
-    let model_json = serde_json::Value::String(model).to_string();
-    let props = PROPS_TEMPLATE
-        .replace("__N_CTX__", &n_ctx.to_string())
-        .replace("__MODEL__", &model_json)
-        .replace("__VISION__", if vision { "true" } else { "false" });
-
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
-        .body(Body::from(props))
-        .unwrap()
-}
-
-/// llama.cpp `/props` 兼容模板（占位符：__N_CTX__ / __MODEL__ / __VISION__）
-const PROPS_TEMPLATE: &str = r#"{
-  "default_generation_settings": {
-    "id": 0,
-    "id_task": 0,
-    "n_ctx": __N_CTX__,
-    "speculative": false,
-    "is_processing": false,
-    "params": {
-      "n_predict": -1,
-      "seed": 4294967295,
-      "temperature": 0.8,
-      "dynatemp_range": 0.0,
-      "dynatemp_exponent": 1.0,
-      "top_k": 40,
-      "top_p": 0.95,
-      "min_p": 0.05,
-      "top_n_sigma": -1.0,
-      "xtc_probability": 0.0,
-      "xtc_threshold": 0.1,
-      "typ_p": 1.0,
-      "repeat_last_n": 64,
-      "repeat_penalty": 1.0,
-      "presence_penalty": 0.0,
-      "frequency_penalty": 0.0,
-      "dry_multiplier": 0.0,
-      "dry_base": 1.75,
-      "dry_allowed_length": 2,
-      "dry_penalty_last_n": -1,
-      "dry_sequence_breakers": ["\n", ":", "\"", "*"],
-      "mirostat": 0,
-      "mirostat_tau": 5.0,
-      "mirostat_eta": 0.1,
-      "stop": [],
-      "max_tokens": -1,
-      "n_keep": 0,
-      "n_discard": 0,
-      "ignore_eos": false,
-      "stream": false,
-      "logit_bias": [],
-      "n_probs": 0,
-      "min_keep": 0,
-      "grammar": "",
-      "grammar_lazy": false,
-      "grammar_triggers": [],
-      "preserved_tokens": [],
-      "chat_format": "",
-      "reasoning_format": "none",
-      "reasoning_in_content": false,
-      "generation_prompt": "",
-      "samplers": ["top_k", "tfs_z", "typical_p", "top_p", "min_p", "temperature"],
-      "backend_sampling": false,
-      "timings_per_token": false,
-      "post_sampling_probs": false,
-      "lora": []
-    },
-    "prompt": "",
-    "next_token": {
-      "has_next_token": false,
-      "has_new_line": false,
-      "n_remain": -1,
-      "n_decoded": 0,
-      "stopping_word": ""
-    }
-  },
-  "total_slots": 1,
-  "model_path": __MODEL__,
-  "role": "model",
-  "modalities": { "vision": __VISION__, "audio": false, "video": false },
-  "chat_template": "",
-  "bos_token": "<s>",
-  "eos_token": "</s>",
-  "build_info": "adm-be-test-ui",
-  "ui_settings": {},
-  "cors_proxy_enabled": false
-}"#;
-
 // ===== 反向代理（/v1/*） =====
 
 async fn proxy_to_model(req: Request<Body>) -> Response<Body> {
-    let (port, _, _) = resolve_target();
-    let Some(port) = port else {
+    let Some(port) = resolve_target() else {
         return json_error(StatusCode::SERVICE_UNAVAILABLE, "没有正在运行的模型");
     };
 
@@ -286,12 +155,10 @@ async fn proxy_to_model(req: Request<Body>) -> Response<Body> {
         Err(e) => return json_error(StatusCode::BAD_REQUEST, &format!("读取请求体失败: {}", e)),
     };
 
-    // llama-ui 依赖 llama.cpp 的 timings 字段显示「prefill / decode 速度」，
-    // vLLM / SGLang 不会主动返回 —— 流式对话请求里补一个 OpenAI 标准的
-    // `stream_options.include_usage`，由代理侧根据响应流补齐 timings（见 sse_timings_stream）
+    // 原生测试页发送标准 OpenAI 请求；代理补 usage，并据 SSE 时间戳合成 prefill/decode timings
     let capture_timings = method == axum::http::Method::POST
         && path == "/v1/chat/completions"
-        && inject_include_usage(&mut body_bytes);
+        && normalize_chat_request(&mut body_bytes);
 
     let mut builder = http_client().request(method, &url);
     for (key, value) in forward_headers.iter() {
@@ -325,12 +192,30 @@ async fn proxy_to_model(req: Request<Body>) -> Response<Body> {
         .map(|v| v.starts_with("text/event-stream"))
         .unwrap_or(false);
 
-    // 流式对话：透传 SSE 的同时统计并在 [DONE] 前追加 timings 记录
+    // 流式对话：透传 SSE 的同时统计并在 [DONE] 前追加 timings 记录。
+    // 上游响应放进独立 task：浏览器断开/点 Stop 时丢弃 Body，AbortOnDrop 会 abort task，
+    // 立即关闭上游连接，避免 vLLM 在客户端已离开后继续无限生成、占满引擎队列。
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, reqwest::Error>>(8);
+    let upstream_task = tokio::spawn(async move {
+        let mut upstream_stream = upstream.bytes_stream();
+        while let Some(chunk) = upstream_stream.next().await {
+            if tx.send(chunk).await.is_err() {
+                break;
+            }
+        }
+    });
+    let guard = AbortOnDrop(upstream_task);
+    let raw_stream = futures_util::stream::unfold((rx, guard), |(mut rx, guard)| async move {
+        match rx.recv().await {
+            Some(item) => Some((item, (rx, guard))),
+            None => None,
+        }
+    });
     let stream: std::pin::Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>> =
         if capture_timings && is_sse {
-            Box::pin(sse_timings_stream(upstream.bytes_stream(), t0))
+            Box::pin(sse_timings_stream(raw_stream, t0))
         } else {
-            Box::pin(upstream.bytes_stream().map(|r| {
+            Box::pin(raw_stream.map(|r| {
                 r.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))
             }))
         };
@@ -339,19 +224,63 @@ async fn proxy_to_model(req: Request<Body>) -> Response<Body> {
         .unwrap_or_else(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "构建代理响应失败"))
 }
 
-/// 流式请求体注入 `stream_options.include_usage = true`（vLLM / SGLang 均支持），
-/// 以便拿到 prompt / completion token 数。请求里已有 stream_options 时不改动。
-fn inject_include_usage(body: &mut Bytes) -> bool {
+/// 客户端断开时 abort 上游转发 task，避免模型继续无效生成。
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// 未显式指定输出上限时注入的默认 `max_tokens`，避免无限生成占满引擎队列。
+const DEFAULT_MAX_TOKENS: i64 = 4096;
+
+/// 归一化聊天请求：补 `max_tokens` / `stream_options.include_usage`，
+/// 并兼容清理旧 llama-ui 缓存请求里的 llama.cpp 扩展字段。
+fn normalize_chat_request(body: &mut Bytes) -> bool {
     let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(body) else {
         return false;
     };
-    if value.get("stream").and_then(|v| v.as_bool()) != Some(true) {
+    let Some(obj) = value.as_object_mut() else {
+        return false;
+    };
+    if obj.get("stream").and_then(|v| v.as_bool()) != Some(true) {
         return false;
     }
-    if value.get("stream_options").is_some() {
-        return true;
+
+    for key in [
+        "return_progress",
+        "sse_ping_interval",
+        "reasoning_format",
+        "reasoning_control",
+        "backend_sampling",
+        "timings_per_token",
+    ] {
+        obj.remove(key);
     }
-    value["stream_options"] = serde_json::json!({ "include_usage": true });
+
+    let has_limit = ["max_tokens", "max_completion_tokens"].iter().any(|key| {
+        obj.get(*key)
+            .and_then(|v| v.as_i64())
+            .map(|n| n > 0)
+            .unwrap_or(false)
+    });
+    if !has_limit {
+        let limit = obj
+            .get("n_predict")
+            .and_then(|v| v.as_i64())
+            .filter(|n| *n > 0)
+            .unwrap_or(DEFAULT_MAX_TOKENS);
+        obj.insert("max_tokens".to_string(), serde_json::json!(limit));
+    }
+
+    if !obj.contains_key("stream_options") {
+        obj.insert(
+            "stream_options".to_string(),
+            serde_json::json!({ "include_usage": true }),
+        );
+    }
     match serde_json::to_vec(&value) {
         Ok(bytes) => {
             *body = Bytes::from(bytes);
@@ -440,7 +369,7 @@ fn process_record(record: &[u8], st: &mut SseTimingsState) -> RecordAction {
         let has_content = value
             .pointer("/choices/0/delta")
             .map(|delta| {
-                ["content", "reasoning_content"].iter().any(|key| {
+                ["content", "reasoning_content", "reasoning"].iter().any(|key| {
                     delta
                         .get(*key)
                         .and_then(|v| v.as_str())
@@ -581,9 +510,7 @@ where
 
 // ===== 静态资源 =====
 
-/// 内嵌测试页不需要 PWA/离线缓存：旧 Service Worker 会缓存 /props、/v1/* 甚至损坏的
-/// CSS 响应，导致「模型已换但测试页仍用旧数据」或「stylesheet 一直加载失败」。
-/// 用同 URL 的无缓存空 SW 替换旧版：激活时清空全部 Cache Storage 并接管页面。
+/// 原生测试页不注册 Service Worker；保留同 URL 的空实现用于清除旧 llama-ui 缓存。
 const NOOP_SW: &str = r#"
 self.addEventListener("install", () => self.skipWaiting());
 self.addEventListener("activate", (event) => {
@@ -616,23 +543,6 @@ fn static_file(path: &str) -> Response<Body> {
             .header(header::CACHE_CONTROL, "no-cache")
             .body(Body::from(file.contents()))
             .unwrap();
-    }
-
-    // SPA 回退：无扩展名的路径（/chat/<id>、/settings 等）回退 index.html
-    let has_extension = rel
-        .rsplit('/')
-        .next()
-        .map(|name| name.contains('.'))
-        .unwrap_or(false);
-    if !has_extension {
-        if let Some(file) = UI_DIR.get_file("index.html") {
-            return Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
-                .header(header::CACHE_CONTROL, "no-cache")
-                .body(Body::from(file.contents()))
-                .unwrap();
-        }
     }
 
     json_error(StatusCode::NOT_FOUND, &format!("Not Found: {}", path))
@@ -675,13 +585,10 @@ fn json_error(status: StatusCode, message: &str) -> Response<Body> {
 // ===== 命令（供 RPC 调用） =====
 
 /// 绑定测试页代理目标，返回主服务端口（前端据此拼 iframe 地址）
-pub fn start(port: Option<u16>, model_id: Option<String>, vision: bool) -> u16 {
+pub fn start(port: Option<u16>) -> u16 {
     let t = target();
     let mut g = t.lock().unwrap_or_else(|e| e.into_inner());
     g.port = port;
-    g.model_id = model_id;
-    g.vision = vision;
-    drop(g);
     *MAIN_PORT.get().unwrap_or(&7788)
 }
 
@@ -690,7 +597,6 @@ pub fn stop() {
     let t = target();
     let mut g = t.lock().unwrap_or_else(|e| e.into_inner());
     g.port = None;
-    g.model_id = None;
 }
 
 // ===== 测试 =====
@@ -718,8 +624,56 @@ mod tests {
         let t = target();
         let mut g = t.lock().unwrap();
         g.port = Some(port);
-        g.model_id = Some("mock-7b".to_string());
-        g.vision = true;
+    }
+
+    #[test]
+    fn normalizes_legacy_llama_ui_chat_request() {
+        let mut body = Bytes::from(
+            serde_json::json!({
+                "messages": [{ "role": "user", "content": "hi" }],
+                "stream": true,
+                "return_progress": true,
+                "sse_ping_interval": 1,
+                "reasoning_format": "auto",
+                "reasoning_control": true,
+                "backend_sampling": false,
+                "timings_per_token": true,
+                "tools": [{ "type": "function", "function": { "name": "get_datetime" } }],
+                "tool_choice": "auto"
+            })
+            .to_string(),
+        );
+        assert!(normalize_chat_request(&mut body));
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["max_tokens"], DEFAULT_MAX_TOKENS);
+        assert_eq!(value["stream_options"]["include_usage"], true);
+        for key in [
+            "return_progress",
+            "sse_ping_interval",
+            "reasoning_format",
+            "reasoning_control",
+            "backend_sampling",
+            "timings_per_token",
+        ] {
+            assert!(value.get(key).is_none(), "应移除 llama.cpp 扩展字段 {}", key);
+        }
+        assert_eq!(value["tools"][0]["function"]["name"], "get_datetime");
+        assert_eq!(value["tool_choice"], "auto");
+    }
+
+    #[test]
+    fn respects_explicit_chat_token_limit() {
+        let mut body = Bytes::from(
+            serde_json::json!({
+                "messages": [{ "role": "user", "content": "hi" }],
+                "stream": true,
+                "max_tokens": 128
+            })
+            .to_string(),
+        );
+        assert!(normalize_chat_request(&mut body));
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["max_tokens"], 128);
     }
 
     /// 模拟 vLLM：/v1/models + 流式 /v1/chat/completions（含 usage 块），其余 404
@@ -772,7 +726,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn static_props_and_proxy_work() {
+    async fn static_assets_and_proxy_work() {
         let _guard = TEST_LOCK.lock().unwrap();
         let (up_port, seen_body) = spawn_mock_upstream().await;
         set_target(up_port);
@@ -780,34 +734,27 @@ mod tests {
         let base = format!("http://127.0.0.1:{}", ui_port);
         let client = reqwest::Client::new();
 
-        // 1) 静态资源：首页 + 内嵌 bundle
-        let resp = client.get(format!("{}/", base)).send().await.unwrap();
-        assert_eq!(resp.status(), 200);
-        let html = resp.text().await.unwrap();
-        assert!(html.contains("_app/immutable/bundle"), "index.html 应包含 bundle 引用");
-
-        // 2) SPA 回退（无扩展名路由）
-        let resp = client.get(format!("{}/chat/abc", base)).send().await.unwrap();
-        assert_eq!(resp.status(), 200);
-
-        // 3) 缺失的带扩展名资源 -> 404
-        let resp = client.get(format!("{}/missing.js", base)).send().await.unwrap();
-        assert_eq!(resp.status(), 404);
-
-        // 3b) llama.cpp 专有接口 -> 404 JSON（不能落入 SPA 回退返回 HTML）
-        let resp = client.get(format!("{}/tools", base)).send().await.unwrap();
-        assert_eq!(resp.status(), 404);
-        assert!(resp.headers()[header::CONTENT_TYPE]
-            .to_str()
-            .unwrap()
-            .contains("application/json"));
-
-        // 3c) 内嵌 CSS 必须可访问且 MIME 正确（否则浏览器报 Verify stylesheet URLs）
-        let resp = client
-            .get(format!("{}/_app/immutable/assets/bundle.opWWFVFD.css", base))
+        let strict = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let resp = strict
+            .get(format!("{}/test-ui?x=1", base))
             .send()
             .await
             .unwrap();
+        assert_eq!(resp.status(), StatusCode::PERMANENT_REDIRECT);
+        assert_eq!(resp.headers()[header::LOCATION], "/test-ui/?x=1");
+
+        // 1) 原生 ESM 测试页与静态资源
+        let resp = client.get(format!("{}/", base)).send().await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let html = resp.text().await.unwrap();
+        assert!(html.contains("./app.js"), "index.html 应引用原生 ESM");
+        assert!(html.contains("./style.css"), "index.html 应引用原生 CSS");
+        assert!(!html.contains("_app/immutable"), "不应再引用 llama-ui 构建产物");
+
+        let resp = client.get(format!("{}/style.css", base)).send().await.unwrap();
         assert_eq!(resp.status(), 200);
         assert!(resp.headers()[header::CONTENT_TYPE]
             .to_str()
@@ -815,7 +762,27 @@ mod tests {
             .starts_with("text/css"));
         assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-cache");
 
-        // 3d) Service Worker 替换为无缓存空实现：激活时清掉旧 Cache Storage
+        let resp = client.get(format!("{}/app.js", base)).send().await.unwrap();
+        assert_eq!(resp.status(), 200);
+        assert!(resp.headers()[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .starts_with("text/javascript"));
+        let app = resp.text().await.unwrap();
+        assert!(app.contains("/v1/chat/completions") || app.contains("./v1/chat/completions"));
+        assert!(app.contains("Prefill") && app.contains("Decode"));
+
+        // 2) 未知路径与已删除的 llama.cpp 接口 -> 404 JSON
+        for path in ["/chat/abc", "/missing.js", "/props", "/tools"] {
+            let resp = client.get(format!("{}{}", base, path)).send().await.unwrap();
+            assert_eq!(resp.status(), 404, "{} 应返回 404", path);
+            assert!(resp.headers()[header::CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .contains("application/json"));
+        }
+
+        // 3) Service Worker 替换为无缓存空实现：激活时清掉旧 Cache Storage
         let resp = client.get(format!("{}/sw.js", base)).send().await.unwrap();
         assert_eq!(resp.status(), 200);
         assert!(resp.headers()[header::CONTENT_TYPE]
@@ -826,43 +793,34 @@ mod tests {
         assert!(sw.contains("caches.keys()"), "SW 应清理旧缓存");
         assert!(!sw.contains("precacheAndRoute"), "SW 不应再缓存静态资源/API");
 
-        // 4) /props 兼容层：n_ctx 来自 max_model_len，modalities.vision 来自入参
-        let resp = client
-            .get(format!("{}/props?autoload=false", base))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), 200);
-        let props: serde_json::Value = resp.json().await.unwrap();
-        assert_eq!(props["default_generation_settings"]["n_ctx"], 4096);
-        assert_eq!(props["modalities"]["vision"], true);
-        assert_eq!(props["model_path"], "mock-7b");
-        assert_eq!(props["role"], "model");
-
-        // 5) /v1/* 透传（含 SSE 流式响应 + timings 合成）
+        // 4) /v1/* 透传（含 SSE 流式响应 + timings 合成）
         let resp = client.get(format!("{}/v1/models", base)).send().await.unwrap();
         assert_eq!(resp.status(), 200);
         let resp = client
             .post(format!("{}/v1/chat/completions", base))
-            .json(&serde_json::json!({ "stream": true, "messages": [{ "role": "user", "content": "hi" }] }))
+            .json(&serde_json::json!({
+                "model": "mock-7b",
+                "stream": true,
+                "max_tokens": 128,
+                "messages": [{ "role": "user", "content": "hi" }]
+            }))
             .send()
             .await
             .unwrap();
         assert_eq!(resp.status(), 200);
 
-        // 5a) 请求体被注入 stream_options.include_usage
+        // 4a) 标准 OpenAI 请求只补 usage，不修改显式 max_tokens
         let echoed = seen_body.lock().unwrap().clone().unwrap_or_default();
-        assert!(
-            echoed.contains("\"include_usage\":true"),
-            "应注入 stream_options.include_usage，实际: {}",
-            echoed
-        );
+        let upstream_body: serde_json::Value = serde_json::from_str(&echoed).unwrap();
+        assert_eq!(upstream_body["max_tokens"], 128);
+        assert_eq!(upstream_body["stream_options"]["include_usage"], true);
+        assert_eq!(upstream_body["model"], "mock-7b");
 
         let text = resp.text().await.unwrap();
         assert!(text.contains("data: "), "SSE 数据应透传");
         assert!(text.contains("\"content\":\"hi\""), "内容块应透传并内联实时 timings");
 
-        // 5b) 内容块内联了实时 timings（等价 timings_per_token）
+        // 4b) 内容块内联了实时 timings
         let live_line = text
             .lines()
             .find(|l| l.contains("\"content\":\"hi\""))
@@ -872,7 +830,7 @@ mod tests {
         assert!(live["timings"]["predicted_n"].as_u64().unwrap_or(0) >= 1);
         assert!(live["timings"]["predicted_ms"].as_u64().unwrap_or(0) >= 1);
 
-        // 5c) [DONE] 之前追加最终 timings 记录，数值来自 usage
+        // 4c) [DONE] 之前追加最终 timings 记录，数值来自 usage
         let done_idx = text.find("[DONE]").expect("应包含 [DONE]");
         let timings_idx = text.find("\"prompt_n\"").expect("应合成最终 timings");
         assert!(timings_idx < done_idx, "最终 timings 必须出现在 [DONE] 之前");
@@ -895,25 +853,18 @@ mod tests {
         let ctx = test_ctx();
         set_ctx(ctx.clone());
         stop();
-        assert_eq!(resolve_target().0, None, "无绑定且无运行态时应为 None");
+        assert_eq!(resolve_target(), None, "无绑定且无运行态时应为 None");
 
         *ctx.running_port.lock().unwrap() = Some(18999);
-        *ctx.running_model_id.lock().unwrap() = Some("ctx-model".to_string());
-        let (port, model_id, vision) = resolve_target();
-        assert_eq!(port, Some(18999), "直接打开 /test-ui/ 时应回落到服务端运行态");
-        assert_eq!(model_id.as_deref(), Some("ctx-model"));
-        assert!(!vision);
+        assert_eq!(resolve_target(), Some(18999), "直接打开 /test-ui/ 时应回落到服务端运行态");
 
-        // 前端显式绑定优先（vision 只存在于显式绑定）
-        start(Some(18998), Some("bound-model".to_string()), true);
-        let (port, model_id, vision) = resolve_target();
-        assert_eq!(port, Some(18998));
-        assert_eq!(model_id.as_deref(), Some("bound-model"));
-        assert!(vision);
+        // 前端显式绑定优先
+        start(Some(18998));
+        assert_eq!(resolve_target(), Some(18998));
 
         stop();
+        assert_eq!(resolve_target(), Some(18999), "解绑后仍回落到真实运行态");
         *ctx.running_port.lock().unwrap() = None;
-        *ctx.running_model_id.lock().unwrap() = None;
     }
 
     fn test_ctx() -> Arc<adm_core::Ctx> {
@@ -935,7 +886,7 @@ mod tests {
         let client = reqwest::Client::new();
 
         let resp = client
-            .get(format!("http://127.0.0.1:{}/props", ui_port))
+            .get(format!("http://127.0.0.1:{}/v1/models", ui_port))
             .send()
             .await
             .unwrap();

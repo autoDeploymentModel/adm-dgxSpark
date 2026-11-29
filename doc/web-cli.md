@@ -104,7 +104,7 @@ adm-dgxSpark version
 | `POST /api/auth/login` | `{token}` → Set-Cookie |
 | `POST /api/rpc/<cmd>` | 38 个命令，参数 camelCase |
 | `GET /api/events?topics=a,b` | SSE 事件流（缺省不含 `model-log`） |
-| `GET /test-ui/` | 内置 llama-ui 测试页（同源代理到运行中模型） |
+| `GET /test-ui/` | 原生 HTML/CSS/ESM 测试页（标准 OpenAI 同源代理） |
 | `POST /api/auth/logout` | 退出登录 |
 
 RPC 成功：`{"ok":true,"data":...}`；失败：`{"ok":false,"code":"...","error":"..."}`（400/401/404/409/499/500）。
@@ -125,7 +125,7 @@ RPC 成功：`{"ok":true,"data":...}`；失败：`{"ok":false,"code":"...","erro
 | 页面能开但数据不刷新 | SSE 被反代缓冲：`proxy_buffering off`、`X-Accel-Buffering: no`；确认 `/api/events` 返回 `text/event-stream` |
 | Docker 权限不足 | `adm-dgxSpark doctor` 看提示；设置页「一键修复」或按页面给出的 `usermod/chgrp/chmod` 命令执行后复检 |
 | 测试页 503 | 模型未运行或已停止；启动模型后重新打开测试页。直接打开 `/test-ui/` 时服务端会按真实运行态转发（无需先打开控制台测试页）；仍 503 说明后端确实没有运行中的模型 |
-| 测试页一直停在加载中 | 现在分别在 `start_test_ui`（10s）、`/test-ui/props`（8s）、iframe 导航（25s）设了超时并显示原因；按提示确认模型已完全启动后点「刷新」，或用「在浏览器中打开」 |
+| 测试页一直停在加载中 | 现在分别在 `start_test_ui`（10s）、`/test-ui/v1/models`（8s）、iframe 导航（25s）设了超时并显示原因；按提示确认模型已完全启动后点「刷新」 |
 | 多机模型提示「引擎进程正常退出（exit=0）」/「被信号终止」 | 多机前台 `docker exec` 退出不代表引擎退出；程序会探测 `/v1/models`，API 仍可用时保留容器与运行状态，不误报正常退出。若 API 也不可用，再按容器退出与日志尾部排查 |
 | 下载/启动请求超时 | 进度以 SSE 为准；反代需 `proxy_read_timeout 3600s` |
 | 数据目录属主错乱 | 不要用 root 跑服务；`sudo chown -R $USER <data>` |

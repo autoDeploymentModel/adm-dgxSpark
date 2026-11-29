@@ -51,7 +51,7 @@ ADM-BE 是面向 **DGX Spark（GB10 / sm_121）** 的本地大模型部署工具
 - **镜像自动准备** — 下载完成时按 `engine_image` / `vllm_image` 拉取镜像（已存在则跳过），启动路径上只做预检，绝不等待拉取。
 - **双机 / 多机集群** — DGX 双机光口直连一键部署（免密 SSH → 光口探测 → 固定 IP → 连通性 → Docker → 写回节点表）；多机 vLLM 严格走 no-Ray，`--nnodes` / `--node-rank` / `--master-addr` / `--tensor-parallel-size` 由后端统一追加。
 - **视频生成** — MiniMax-H3（ComfyUI）单机部署：镜像与权重分开准备、互斥下载、状态可视，直出 768p/24fps 立体声视频，独立「视频生成」页管理。
-- **内置测试台** — 内嵌 llama-ui 静态页面，经同源代理到运行中的模型，直接测对话并查看 prefill / decode 速度（代理合成 llama.cpp 风格 `timings`）。
+- **内置测试台** — 原生 HTML/CSS/ESM 聊天页，经同源 OpenAI 代理到运行中的模型，直接测对话并查看每轮 prefill / decode 速度（代理合成 `timings`）。
 - **统一日志** — web / CLI / docker / core 全部写入按日 JSONL（`logs/YYYY-MM-DD.jsonl`），字段含 `source` / `category` / `tag` / `model_id` / `stream`，便于 AI 与 jq 分析；设置页按日查看、导出 `.jsonl`、清除。详见 [`doc/logging.md`](doc/logging.md)。
 - **安全默认** — 首启生成访问 token，浏览器登录换 HttpOnly cookie，CLI 走 `Authorization: Bearer`；登录失败按 IP 限速。
 - **健壮退出** — SIGINT / SIGTERM 时停止容器并清理进程树，不留残留。
@@ -148,7 +148,7 @@ sudo adm-dgxSpark service install --print   # 只打印单元内容，不写文�
 | 模型列表 | `#/list` | 适配机型过滤、下载 / 启动 / 停止模型、打开 WebUI |
 | 视频生成 | `#/video` | MiniMax-H3（ComfyUI）镜像与权重准备、启停、打开 WebUI |
 | 设置 | `#/settings` | 模型启动参数、Docker 镜像 / 代理、DGX 直连配置、外观主题、运行日志、版本与关于 |
-| 测试 | `#/test` | 内嵌 llama-ui，对运行中的模型做对话与速度测试 |
+| 测试 | `#/test` | 内嵌原生聊天页，对运行中的模型做标准 OpenAI 对话与速度测试 |
 
 **HTTP 契约**（契约源 `doc/web-cli-implementation-spec.md`）：
 
@@ -156,7 +156,7 @@ sudo adm-dgxSpark service install --print   # 只打印单元内容，不写文�
 - `GET /api/events?topics=a,b` — SSE 事件流，心跳 15s；缺省不订阅 `model-log`。
 - 鉴权：默认强制 token；浏览器登录换 HttpOnly cookie，CLI 用 `Authorization: Bearer`。
 - 静态资源：未登录访问 `GET /` 返回内嵌登录页，登录后才下发 SPA。
-- 内置测试页：`/test-ui/*` 与 `/props`、`/v1/*` 同源挂载，代理到运行中模型端口。
+- 内置测试页：`/test-ui/*` 为原生 ESM 页面，根路径 `/v1/*` 同源代理到运行中模型端口；每轮显示 prefill / decode 速度。
 
 主要事件（名字与字段稳定，前端按名订阅）：
 

@@ -40,13 +40,13 @@ scripts/docker/     ComfyUI/镜像构建脚本（不参与编译）
 - 鉴权：默认强制 token（`<data>/token`，首启生成）；浏览器登录换 HttpOnly cookie，CLI 用 `Authorization: Bearer`。
 - 登录失败限速：同 IP 连续 5 次失败后 10s 内拒绝；Host 不做白名单校验（任意域名/IP 均可访问）。
 - 静态：未登录 `GET /` 返回服务端内嵌登录页；登录后才下发 SPA。
-- 内置测试页：`/test-ui/*` 与根路径 `/props`、`/v1/*` 同源挂载（`crates/adm-server/src/test_ui.rs`），代理到运行中模型端口。
+- 内置测试页：`/test-ui/*` 为原生 HTML/CSS/ESM 聊天页，根路径 `/v1/*` 同源代理到运行中模型端口（`crates/adm-server/src/test_ui.rs`）；每轮显示 prefill / decode 速度。
 
 ## 前端约定
 
 - **传输层只走 `web/api.js`**：`invoke(cmd,args)` → RPC；`listen(topic,cb)` → SSE，回调保留 Tauri 形状 `{payload}`。视图模块（`template / mount / unmount / handleTauriEvent`）与 `window.__adm_invoke` / `__adm_listen` / `__adm_state` / `openUrl` / `ADM` 名字不变。
 - 全局事件监听只在 `index.html` `init()` 注册一次、永不释放；视图只做 DOM 更新。
-- 远程访问：后端地址一律用 `location.hostname` 拼接（模型 WebUI、测试页），不要写 `127.0.0.1`。
+- 远程访问：模型 WebUI 用 `location.hostname` 拼接；内嵌测试页用 `location.origin + "/test-ui/"`，不要写 `127.0.0.1`。
 - 类型：全局声明在 `web/types.d.ts`，不得新增 `// @ts-nocheck`，用 JSDoc。
 
 ## Rust 侧约定

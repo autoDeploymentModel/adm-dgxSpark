@@ -57,7 +57,7 @@ crates/adm-server/
   src/events.rs                 # SSE hub + 512 条环形缓冲
   src/auth.rs                   # token / session / 限速 / Host-Origin 校验
   src/static_files.rs           # include_dir! + --web-dir
-  src/test_ui.rs                # llama-ui 静态、/props 合成、/v1 流式代理（HTTP 部分）
+  src/test_ui.rs                # 原生 ESM 静态页、/v1 流式代理、timings 合成
 crates/adm-cli/
   src/main.rs                   # clap 定义
   src/cmd/{serve,status,model,config,logs,doctor,token,service}.rs
@@ -68,7 +68,7 @@ scripts/docker/                 # 不动
 doc/                            # 文档更新见 §9-P5
 ```
 
-`src-tauri/ui/`（llama-ui 静态产物）迁到 `crates/adm-server/ui/`，`include_dir!` 路径同步修改。
+`crates/adm-server/ui/` 为原生 `index.html` / `style.css` / `app.js`，由 `include_dir!` 内嵌。
 
 ### 3.1 依赖清单
 
@@ -96,10 +96,10 @@ doc/                            # 文档更新见 §9-P5
 | POST | `/api/auth/logout` | 清 cookie |
 | POST | `/api/rpc/:cmd` | 见 §4.2 |
 | GET | `/api/events` | SSE，见 §4.3 |
-| GET | `/test-ui/*` | llama-ui 静态 + `/props` + `/v1/*` 代理（同源挂载，见 §6.6） |
+| GET | `/test-ui/*` | 原生 HTML/CSS/ESM 聊天页 + `/v1/*` 代理（同源挂载，见 §6.6） |
 | GET | 其他非 `/api`、非 `/test-ui` | 回退 `index.html`（hash 路由） |
 
-> `/test-ui` 必须同时把 `props` 与 `v1/*` 挂在根路径（`/props`、`/v1/*`）作为别名：llama-ui 若使用绝对路径也能命中，避免整页 404。
+> `/test-ui` 使用相对路径请求 `./v1/models`、`./v1/chat/completions`；根路径 `/v1/*` 别名仍保留，兼容绝对路径请求。
 
 ### 4.2 RPC 协议
 
@@ -337,11 +337,11 @@ pub async fn download_model(ctx: &Ctx, args: DownloadModelArgs) -> Result<(), Ap
 
 ### 6.6 test_ui 迁移（最容易出错，按此执行）
 
-- 保留 `pages/test_ui.rs` 中的**目标状态**与 `start_test_ui`/`stop_test_ui` 命令（无 HTTP 依赖）。
-- HTTP 部分（`handle_any`、`props_shim`、`static_file`、`proxy_to_model`、`UI_DIR`）迁入 `crates/adm-server/src/test_ui.rs`，作为 `Router::nest_service("/test-ui", ...)`，同时根路径注册 `/props`、`/v1/*` 别名。
-- 监听：不再单独 bind 端口，`UI_PORT` 常量与 `ensure_server()` 删除；`start_test_ui` 返回 `7788`。
-- 前端 `test.js`：`chatFrameUrl = location.protocol + "//" + location.hostname + ":" + port + "/test-ui/"`。
-- **验证**：打开测试页 iframe，Network 里 `props`、`v1/chat/completions` 均 200 且流式返回；模型未运行时 `/props` 返回 503 且 UI 显示 Server unavailable。
+- HTTP 部分（`handle_any`、`static_file`、`proxy_to_model`、`UI_DIR`）位于 `crates/adm-server/src/test_ui.rs`，显式挂载 `/test-ui`、`/test-ui/`、`/test-ui/{*rest}` 与根路径 `/v1/*`。
+- 静态页为原生 HTML/CSS/ESM，只发送标准 OpenAI `chat/completions` 请求；不再使用 llama.cpp `/props` 或 llama-ui。
+- 监听：不再单独 bind 端口，`start_test_ui` 返回主服务端口。
+- 前端 `test.js` 用 `location.origin + "/test-ui/"` 加载 iframe。
+- **验证**：Network 里 `v1/models`、`v1/chat/completions` 均 200 且流式返回；每轮显示 prefill / decode 速度；模型未运行时 `/v1/*` 返回 503。
 
 ---
 
@@ -436,7 +436,7 @@ export function onAuthLost(cb)                 // 401 时回调（用于弹登�
 | ID | 任务 | 判据 |
 |---|---|---|
 | P3-1 | `get_hardware_info` 自实现（sysinfo + `nvidia-smi` 解析） | 硬件栏数值与 `nvidia-smi`/`free -m` 一致；无 GPU 时不报错 |
-| P3-2 | test_ui 并入主服务（§6.6）+ `start_test_ui` 返回端口 | 测试页可对话、timings 正常、模型停止后 `/props` 503 |
+| P3-2 | test_ui 并入主服务（§6.6）+ `start_test_ui` 返回端口 | 原生测试页可对话、timings 正常、模型停止后 `/v1/*` 503 |
 | P3-3 | 单实例（端口占用 → exit 3）、pid 文件、SIGINT/SIGTERM 清理 | `kill -TERM` 后容器被清、pid 删除；重复启动退出码 3 |
 | P3-4 | 删除 `src-tauri/` 全部残留（`tauri.conf.json`、`capabilities/`、`build.rs`、`gen/`、`icons/`、`entitlements.plist`）、`package.json` 去 `@tauri-apps/cli`、脚本改 `cargo` | `rg -i tauri --glob '!doc/**' --glob '!**/*.md'` 无输出；`cargo build --release` 产物不依赖 webkit |
 
@@ -502,7 +502,7 @@ export function onAuthLost(cb)                 // 401 时回调（用于弹登�
 
 | 风险 | 触发信号 | 处置 |
 |---|---|---|
-| llama-ui 在子路径下路径解析异常 | P3-2 中 Network 出现 404 或 SPA 回 HTML | 追加根路径别名（§4.1 已预留）；仍不行则退回独立端口 17890 并绑定 `0.0.0.0`，iframe 用 `location.hostname`（D4 的退化分支） |
+| 原生测试页静态资源缺失 | `/test-ui/` 的 JS/CSS 404 或 MIME 错误 | 检查 `crates/adm-server/ui/` 的 `index.html` / `style.css` / `app.js` 是否随二进制重新编译内嵌 |
 | 长任务被反代/浏览器断开 | `download_model` 前端报 network error | 进度以 SSE 为准；文档给 nginx `proxy_read_timeout 3600s`、`proxy_buffering off` 样例；必要时引入 `?detach=1` |
 | 前端跨源 iframe 被企业策略拦截 | iframe 空白 | 提示用户直接用 `/test-ui/` 新标签打开（页面已有"打开"按钮） |
 | token 明文嗅探 | 局域网抓包 | 文档强制建议 SSH 隧道 / TLS 反代；P5 可选 `--tls-cert/--tls-key`（不在本次范围） |
@@ -549,7 +549,7 @@ P0 验证结果（Windows / debug 构建）：
 4. `--open` 仅做「拉起浏览器」的尽力尝试；`--no-auto-permission` 已被 CLI 接受但权限自检尚未接入（P3/P4）。
 5. 构建产物目录暂复用 `src-tauri/target`（`.cargo/config.toml`），P5 删除 `src-tauri` 时改回默认 `target/`。
 6. `Ctx::emit` 返回 `Result<(), SendError<Event>>`，历史 `.ok()` 调用点保持可用。
-7. 测试页用**显式路由**而非 `nest`：`/test-ui`、`/test-ui/`、`/test-ui/{*rest}` 与根路径 `/props`、`/v1/*` 都指向 `test_ui::handle_any`，由它剥离前缀（axum `nest` 对尾斜杠 `/test-ui/` 不匹配）。
+7. 测试页用**显式路由**而非 `nest`：`/test-ui`、`/test-ui/`、`/test-ui/{*rest}` 与根路径 `/v1/*` 都指向 `test_ui::handle_any`，由它剥离前缀（axum `nest` 对尾斜杠 `/test-ui/` 不匹配）。
 8. CLI 的 HTTP 客户端改为 `reqwest::Client`（async）：blocking 版本在 tokio 运行时内会 panic（Cannot drop a runtime in a blocking context）。
 9. 构建目录迁回默认 `target/`；`src-tauri/`、`.cargo/config.toml`、`scripts/sign-windows.ps1`、`scripts/generate-icons.py` 已删除。
 10. 「设置 → 运行日志」实时刷新：面板可见时前端才订阅 `model-log`（离开面板退订），且用 `api.js` 新增的 `listenIsolated` **单开一条 SSE**，不重建主连接 topics，避免切换日志页时重连丢 `model-started`/`model-stopped`；事件只作刷新信号，内容仍从日志文件读取，另保留 2s 轮询兜底只落盘不 emit 的日志（设置保存 / Docker 操作等）。当天日志文件尚未生成时轮询不停，文件出现后自动切入；`logger::read_log` 只读文件尾部（最多 2MB / 5000 行），避免高频刷新整文件读入内存。

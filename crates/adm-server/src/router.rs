@@ -43,7 +43,7 @@ pub fn build(state: Arc<AppSrv>) -> Router {
         .route("/api/health", get(health))
         .route("/api/auth/login", post(auth::login))
         .merge(protected)
-        // 内置测试页：/test-ui/* 与根路径 /props、/v1/* 同源（llama-ui 兼容相对与绝对路径）
+        // 内置原生测试页：/test-ui/* 与根路径 /v1/* 同源代理
         .route("/props", axum::routing::any(crate::test_ui::handle_any))
         .route("/v1", axum::routing::any(crate::test_ui::handle_any))
         .route("/v1/{*rest}", axum::routing::any(crate::test_ui::handle_any))

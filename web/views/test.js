@@ -131,12 +131,12 @@ function timeoutOf(promise, ms, message) {
   });
 }
 
-/** 等代理就绪：/props 503（未绑定或模型未就绪）时不挂 iframe，给出可读原因 */
+/** 等模型 API 就绪：/v1/models 不可用时不挂 iframe，给出可读原因 */
 async function proxyReady(els, seq) {
   var ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
   var timer = ctrl ? setTimeout(function() { ctrl.abort(); }, 8000) : 0;
   try {
-    var res = await fetch("/test-ui/props?autoload=false", {
+    var res = await fetch("/test-ui/v1/models", {
       credentials: "same-origin",
       cache: "no-store",
       signal: ctrl ? ctrl.signal : undefined
@@ -149,7 +149,7 @@ async function proxyReady(els, seq) {
       var body = await res.json();
       detail = (body && body.error && body.error.message) || "";
     } catch (_) {}
-    showHint(els, _t("测试页代理未就绪") + "（/props " + res.status +
+    showHint(els, _t("测试页代理未就绪") + "（/v1/models " + res.status +
       (detail ? "：" + detail : "") + "），" + _t("请确认模型已完全启动后点「刷新」"));
     return false;
   } catch (e) {
@@ -160,7 +160,7 @@ async function proxyReady(els, seq) {
   }
 }
 
-/** 清除旧 llama-ui Service Worker / Cache Storage，避免缓存损坏的 CSS 或旧 /props、/v1 响应 */
+/** 清除旧 llama-ui Service Worker / Cache Storage，避免旧页面缓存干扰原生测试页 */
 async function clearLegacyTestUiCache() {
   if (!("serviceWorker" in navigator)) return;
   try {
@@ -243,10 +243,8 @@ async function loadChatFrame() {
   els.hint.style.display = "flex";
   els.hint.textContent = _t("测试页面加载中...");
   try {
-    var model = (st.modelList || []).find(function(m) { return m.model_id === modelId; });
-    var vision = !!(model && model.support_images);
     await timeoutOf(
-      invoke()("start_test_ui", { port: port, modelId: modelId, vision: vision }),
+      invoke()("start_test_ui", { port: port }),
       10000,
       _t("start_test_ui 10 秒未返回（服务端未响应）")
     );
@@ -262,7 +260,7 @@ async function loadChatFrame() {
       clearLoadWatch();
       if (els.frame.getAttribute("src")) els.hint.style.display = "none";
     };
-    // 附加 cache-buster：同一地址也能强制 iframe 重新加载（SvelteKit base 按路径计算，不受 query 影响）
+    // 附加 cache-buster：确保刷新时重新加载原生 ESM 页面
     els.frame.src = url + (url.indexOf("?") === -1 ? "?" : "&") + "t=" + Date.now();
     els.frame.style.display = "block";
     loadWatchTimer = setTimeout(function() {
@@ -284,7 +282,7 @@ function handleTauriEvent(type, payload) {
   if (type === "model-started" || type === "model-stopped") {
     framedModelId = null;
     if (type === "model-stopped") {
-      // 解绑代理目标：/props 与 /v1/* 返回 503，避免指向已停止的端口
+      // 解绑代理目标：/v1/* 返回 503，避免指向已停止的端口
       invoke()("stop_test_ui").catch(function() {});
     }
     loadChatFrame();
