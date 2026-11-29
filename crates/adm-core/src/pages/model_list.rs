@@ -2682,9 +2682,11 @@ fn log_skipped_flags(engine: &str, skipped: &[String]) {
     );
 }
 
-/// 把 vllm_args 拼接为 `--key value` 追加到 args；规则同 start_vllm_docker（仅非空/非默认值）。
+/// 把设置页 vllm_args 拼接为 `--key value` 追加到 args。
+/// 当前仅剩 ctx_size → `--max-model-len`、distributed_executor_backend 与 extra_args 手工参数；
+/// TP / 显存占比 / 量化 / KV Cache / 调度等全部由模型清单 vllm_flags 承载（清单为权威源）。
 /// `ctx_size`：设置页 launch_params.ctx_size（>0 时追加 `--max-model-len`，0/None = 模型自带默认）。
-/// `manifest_keys`：模型清单 vllm_flags 已声明的键，命中即跳过（清单为权威源）。
+/// `manifest_keys`：模型清单 vllm_flags 已声明的键，命中即跳过。
 /// 全大写 KEY=VALUE 行视为环境变量误填，跳过并提示（避免误写成 --NCCL_DEBUG 之类 CLI 参数）。
 /// 返回被跳过的键（调用方据此写日志，避免重复 flag 静默生效）。
 fn push_vllm_args(
@@ -2699,47 +2701,8 @@ fn push_vllm_args(
             push_flag_if_absent(args, manifest_keys, "max-model-len", Some(ctx.to_string()), &mut skipped);
         }
     }
-    if vllm_args.tensor_parallel_size > 1 {
-        push_flag_if_absent(args, manifest_keys, "tensor-parallel-size", Some(vllm_args.tensor_parallel_size.to_string()), &mut skipped);
-    }
-    if vllm_args.gpu_memory_utilization > 0.0 {
-        push_flag_if_absent(args, manifest_keys, "gpu-memory-utilization", Some(format!("{}", vllm_args.gpu_memory_utilization)), &mut skipped);
-    }
-    if !vllm_args.quantization.is_empty() {
-        push_flag_if_absent(args, manifest_keys, "quantization", Some(vllm_args.quantization.clone()), &mut skipped);
-    }
-    if !vllm_args.kv_cache_dtype.is_empty() {
-        push_flag_if_absent(args, manifest_keys, "kv-cache-dtype", Some(vllm_args.kv_cache_dtype.clone()), &mut skipped);
-    }
-    if !vllm_args.reasoning_parser.is_empty() {
-        push_flag_if_absent(args, manifest_keys, "reasoning-parser", Some(vllm_args.reasoning_parser.clone()), &mut skipped);
-    }
-    if !vllm_args.tool_call_parser.is_empty() {
-        push_flag_if_absent(args, manifest_keys, "tool-call-parser", Some(vllm_args.tool_call_parser.clone()), &mut skipped);
-    }
-    if vllm_args.trust_remote_code {
-        push_flag_if_absent(args, manifest_keys, "trust-remote-code", None, &mut skipped);
-    }
-    if vllm_args.enable_auto_tool_choice {
-        push_flag_if_absent(args, manifest_keys, "enable-auto-tool-choice", None, &mut skipped);
-    }
     if !vllm_args.distributed_executor_backend.is_empty() {
         push_flag_if_absent(args, manifest_keys, "distributed-executor-backend", Some(vllm_args.distributed_executor_backend.clone()), &mut skipped);
-    }
-    if !vllm_args.load_format.is_empty() {
-        push_flag_if_absent(args, manifest_keys, "load-format", Some(vllm_args.load_format.clone()), &mut skipped);
-    }
-    if vllm_args.block_size > 0 {
-        push_flag_if_absent(args, manifest_keys, "block-size", Some(vllm_args.block_size.to_string()), &mut skipped);
-    }
-    if !vllm_args.tokenizer_mode.is_empty() {
-        push_flag_if_absent(args, manifest_keys, "tokenizer-mode", Some(vllm_args.tokenizer_mode.clone()), &mut skipped);
-    }
-    if vllm_args.max_num_seqs > 0 {
-        push_flag_if_absent(args, manifest_keys, "max-num-seqs", Some(vllm_args.max_num_seqs.to_string()), &mut skipped);
-    }
-    if vllm_args.max_num_batched_tokens != 0 {
-        push_flag_if_absent(args, manifest_keys, "max-num-batched-tokens", Some(vllm_args.max_num_batched_tokens.to_string()), &mut skipped);
     }
     for line in vllm_args.extra_args.lines() {
         let line = line.trim();
@@ -2774,15 +2737,12 @@ fn push_vllm_args(
     skipped
 }
 
-/// 把设置页 vllm_args 中的通用子集映射为 SGLang `launch_server` 参数：
-/// ctx_size → `--context-length`、tp → `--tp`、gpu-memory-utilization → `--mem-fraction-static`、
-/// trust-remote-code → `--trust-remote-code`。其余 vLLM 专属字段（quantization / kv-cache /
-/// load-format / block-size / parser / max-num-* 等）合法值两边不同，不映射，
-/// 由模型清单 vllm_flags 承载完整 SGLang 配方（追加在最后，优先级最高）。
+/// 把设置页 launch_params.ctx_size 映射为 SGLang `launch_server` 的 `--context-length`。
+/// 其余参数（TP / 显存占比 / 量化 / KV Cache / 调度等）由模型清单 vllm_flags 承载完整 SGLang 配方
+/// （追加在最后，优先级最高）。
 /// `manifest_keys`：模型清单已声明的键，命中即跳过（同上，避免重复 flag）。
 fn push_sglang_args(
     args: &mut Vec<String>,
-    vllm_args: &VllmArgs,
     ctx_size: Option<i32>,
     manifest_keys: &HashSet<String>,
 ) -> Vec<String> {
@@ -2791,15 +2751,6 @@ fn push_sglang_args(
         if ctx > 0 {
             push_flag_if_absent(args, manifest_keys, "context-length", Some(ctx.to_string()), &mut skipped);
         }
-    }
-    if vllm_args.tensor_parallel_size > 1 {
-        push_flag_if_absent(args, manifest_keys, "tp", Some(vllm_args.tensor_parallel_size.to_string()), &mut skipped);
-    }
-    if vllm_args.gpu_memory_utilization > 0.0 {
-        push_flag_if_absent(args, manifest_keys, "mem-fraction-static", Some(format!("{}", vllm_args.gpu_memory_utilization)), &mut skipped);
-    }
-    if vllm_args.trust_remote_code {
-        push_flag_if_absent(args, manifest_keys, "trust-remote-code", None, &mut skipped);
     }
     skipped
 }
@@ -2990,7 +2941,6 @@ fn build_multi_node_worker_vllm_args(
 fn build_head_sglang_exec_args(
     model_id: &str,
     port: u16,
-    vllm_args: &VllmArgs,
     vllm_flags: &Option<Vec<String>>,
     mn: &MultiNodeArgs,
     ctx_size: Option<i32>,
@@ -3008,7 +2958,7 @@ fn build_head_sglang_exec_args(
         port.to_string(),
     ];
     let manifest_keys = manifest_flag_keys(vllm_flags);
-    let skipped = push_sglang_args(&mut args, vllm_args, ctx_size, &manifest_keys);
+    let skipped = push_sglang_args(&mut args, ctx_size, &manifest_keys);
     push_vllm_flags(&mut args, vllm_flags);
     log_skipped_flags("SGLang", &skipped);
     let n_nodes = mn.nodes.len();
@@ -3030,7 +2980,6 @@ fn build_head_sglang_exec_args(
 fn build_multi_node_worker_sglang_args(
     model_id: &str,
     port: u16,
-    vllm_args: &VllmArgs,
     vllm_flags: &Option<Vec<String>>,
     rank: usize,
     mn: &MultiNodeArgs,
@@ -3049,7 +2998,7 @@ fn build_multi_node_worker_sglang_args(
         port.to_string(),
     ];
     let manifest_keys = manifest_flag_keys(vllm_flags);
-    let skipped = push_sglang_args(&mut args, vllm_args, ctx_size, &manifest_keys);
+    let skipped = push_sglang_args(&mut args, ctx_size, &manifest_keys);
     push_vllm_flags(&mut args, vllm_flags);
     log_skipped_flags("SGLang", &skipped);
     let n_nodes = mn.nodes.len();
@@ -3199,7 +3148,6 @@ async fn start_multi_node(
     // （产生重复 flag：vLLM 会打印 `Found duplicate keys --tensor-parallel-size`，
     // 且两值不一致时以谁为准取决于解析顺序）。
     vllm_args.distributed_executor_backend.clear();
-    vllm_args.tensor_parallel_size = 0;
     let port: u16 = params.port.unwrap_or(8000);
     validate_multi_node(&mn, port)?;
     let n_nodes = mn.nodes.len();
@@ -3650,7 +3598,7 @@ async fn start_multi_node(
         let node = &mn.nodes[*i];
         let worker_vllm_args = if is_sglang {
             build_multi_node_worker_sglang_args(
-                model_id, port, &vllm_args, &vllm_flags, *i, &mn, params.ctx_size,
+                model_id, port, &vllm_flags, *i, &mn, params.ctx_size,
             )
         } else {
             build_multi_node_worker_vllm_args(
@@ -3691,7 +3639,7 @@ async fn start_multi_node(
     // 用 build_head_*_exec_args 拼命令 tokens；经 sh_quote + bash -c 串成一行，整段塞进
     // `docker exec -i <head_container> bash -c "<cmd>"`，child stdout/stderr 仍归我们管。
     let vllm_exec_args = if is_sglang {
-        build_head_sglang_exec_args(model_id, port, &vllm_args, &vllm_flags, &mn, params.ctx_size)
+        build_head_sglang_exec_args(model_id, port, &vllm_flags, &mn, params.ctx_size)
     } else {
         build_head_vllm_exec_args(model_id, port, &vllm_args, &vllm_flags, &mn, params.ctx_size)
     };
@@ -4920,12 +4868,12 @@ async fn start_sglang_docker(
     args.push("--port".to_string());
     args.push(port.to_string());
 
-    // 设置页参数子集（ctx_size → --context-length / tp / mem-fraction-static / trust-remote-code）：
+    // 设置页参数子集（ctx_size → --context-length）：
     // 仅在默认 LLM 启动入口生效；自定义 engine_command（如扩散服务 `sglang serve`）下这些
     // LLM 专属参数会被拒绝，整体跳过，完整参数由模型清单 vllm_flags 承载
     if engine_command.is_empty() {
         let manifest_keys = manifest_flag_keys(&engine_flags);
-        let skipped = push_sglang_args(&mut args, &sglang_args, params.ctx_size, &manifest_keys);
+        let skipped = push_sglang_args(&mut args, params.ctx_size, &manifest_keys);
         if !skipped.is_empty() {
             crate::common::utils::logger::model_log(app, model_id, "INFO", "MODEL", &format!("设置页 SGLang 参数与模型清单 vllm_flags 重名，按清单取值（跳过重复 flag）：{}", skipped.join(" ")), "stdout");
         }
@@ -5443,61 +5391,46 @@ mod tests {
         manifest_flag_keys(&Some(flags.iter().map(|s| s.to_string()).collect()))
     }
 
-    /// 清单已声明的键不再由设置页重复注入：`--block-size` 只出现一次
-    /// （DeepSeek-V4-Flash 启动日志里的 `Found duplicate keys --block-size`）
+    /// 清单已声明的键不再由设置页重复注入：`--max-model-len` 只出现一次
     #[test]
     fn settings_flags_skip_manifest_duplicates() {
         let manifest = keys_of(&[
-            "--block-size 256",
-            "--trust-remote-code",
+            "--max-model-len 8192",
             "--speculative-config {\"method\":\"dspark\"}",
         ]);
-        assert!(manifest.contains("block-size"));
-        assert!(manifest.contains("trust-remote-code"));
+        assert!(manifest.contains("max-model-len"));
         assert!(manifest.contains("speculative-config"));
 
-        let vllm_args = VllmArgs {
-            block_size: 256,
-            trust_remote_code: true,
-            ..Default::default()
-        };
         let mut args: Vec<String> = Vec::new();
-        let skipped = push_vllm_args(&mut args, &vllm_args, None, &manifest);
+        let skipped = push_vllm_args(&mut args, &VllmArgs::default(), Some(8192), &manifest);
         assert!(args.is_empty(), "不应再注入重复 flag: {:?}", args);
-        assert_eq!(skipped, vec!["--trust-remote-code".to_string(), "--block-size".to_string()]);
+        assert_eq!(skipped, vec!["--max-model-len".to_string()]);
     }
 
-    /// 清单未声明的键仍按设置页注入
+    /// 清单未声明的键仍按设置页注入（ctx_size 与 extra_args）
     #[test]
     fn settings_flags_kept_when_manifest_lacks_key() {
         let vllm_args = VllmArgs {
-            block_size: 128,
-            gpu_memory_utilization: 0.8,
+            extra_args: "disable-cuda-graph\nmax-num-seqs=64".to_string(),
             ..Default::default()
         };
         let mut args: Vec<String> = Vec::new();
         let skipped = push_vllm_args(&mut args, &vllm_args, Some(4096), &HashSet::new());
         assert!(skipped.is_empty());
-        let expected: Vec<String> = ["--max-model-len", "4096", "--gpu-memory-utilization", "0.8", "--block-size", "128"]
+        let expected: Vec<String> = ["--max-model-len", "4096", "--disable-cuda-graph", "--max-num-seqs", "64"]
             .iter()
             .map(|s| s.to_string())
             .collect();
         assert_eq!(args, expected);
     }
 
-    /// SGLang 子集同样去重（清单 `--tp` 存在时设置页不再重复推 `--tp`）
+    /// SGLang 仅映射 context-length，清单同名键存在时不重复注入
     #[test]
     fn sglang_flags_skip_manifest_duplicates() {
-        let manifest = keys_of(&["--tp 2", "--mem-fraction-static 0.8"]);
-        let vllm_args = VllmArgs {
-            tensor_parallel_size: 2,
-            gpu_memory_utilization: 0.8,
-            trust_remote_code: true,
-            ..Default::default()
-        };
+        let manifest = keys_of(&["--context-length 8192"]);
         let mut args: Vec<String> = Vec::new();
-        let skipped = push_sglang_args(&mut args, &vllm_args, None, &manifest);
-        assert_eq!(args, vec!["--trust-remote-code".to_string()]);
-        assert_eq!(skipped, vec!["--tp".to_string(), "--mem-fraction-static".to_string()]);
+        let skipped = push_sglang_args(&mut args, Some(8192), &manifest);
+        assert!(args.is_empty(), "SGLang 不应注入重复 flag: {:?}", args);
+        assert_eq!(skipped, vec!["--context-length".to_string()]);
     }
 }

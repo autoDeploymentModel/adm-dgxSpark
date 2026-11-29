@@ -111,6 +111,79 @@ let framedModelId = null;
 let chatFrameUrl = "";
 // 加载序号：模型快速启停时丢弃过期的异步结果，避免旧请求覆盖新状态
 let loadSeq = 0;
+// iframe 导航看门狗：迟迟不触发 load 时给出可见原因，而不是永远停在“加载中”
+let loadWatchTimer = 0;
+
+function showHint(els, text) {
+  els.hint.style.display = "flex";
+  els.hint.textContent = text;
+}
+
+function clearLoadWatch() {
+  if (loadWatchTimer) { clearTimeout(loadWatchTimer); loadWatchTimer = 0; }
+}
+
+/** 给 Promise 加超时：避免 RPC 长期 pending 时页面停在“加载中” */
+function timeoutOf(promise, ms, message) {
+  return new Promise(function(resolve, reject) {
+    var timer = setTimeout(function() { reject(new Error(message)); }, ms);
+    promise.then(
+      function(v) { clearTimeout(timer); resolve(v); },
+      function(e) { clearTimeout(timer); reject(e); }
+    );
+  });
+}
+
+/** 等代理就绪：/props 503（未绑定或模型未就绪）时不挂 iframe，给出可读原因 */
+async function proxyReady(els, seq) {
+  var ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+  var timer = ctrl ? setTimeout(function() { ctrl.abort(); }, 8000) : 0;
+  try {
+    var res = await fetch("/test-ui/props?autoload=false", {
+      credentials: "same-origin",
+      cache: "no-store",
+      signal: ctrl ? ctrl.signal : undefined
+    });
+    if (timer) clearTimeout(timer);
+    if (seq !== loadSeq) return false;
+    if (res.ok) return true;
+    var detail = "";
+    try {
+      var body = await res.json();
+      detail = (body && body.error && body.error.message) || "";
+    } catch (_) {}
+    showHint(els, _t("测试页代理未就绪") + "（/props " + res.status +
+      (detail ? "：" + detail : "") + "），" + _t("请确认模型已完全启动后点「刷新」"));
+    return false;
+  } catch (e) {
+    if (timer) clearTimeout(timer);
+    if (seq !== loadSeq) return false;
+    showHint(els, _t("测试页代理未就绪: ") + e);
+    return false;
+  }
+}
+
+/** 直接打开 #/test（未经过首页）时，从服务端补齐运行态 */
+async function syncRunningState() {
+  var st = S();
+  if (st.runningModelId && st.runningModelPort) {
+    if (!st.modelList || !st.modelList.length) {
+      try { st.modelList = await timeoutOf(invoke()("fetch_model_list"), 5000, "fetch_model_list"); } catch (_) {}
+    }
+    return;
+  }
+  try {
+    var status = await timeoutOf(invoke()("get_model_status"), 5000, "get_model_status");
+    if (!status || !status.running || !status.model_id || !status.port) return;
+    st.runningModelId = status.model_id;
+    st.runningModelPort = status.port;
+    if (!st.modelList || !st.modelList.length) {
+      try { st.modelList = await timeoutOf(invoke()("fetch_model_list"), 5000, "fetch_model_list"); } catch (_) {}
+    }
+  } catch (e) {
+    console.warn("[test] 获取模型状态失败:", e);
+  }
+}
 
 function chatEls() {
   return {
@@ -124,6 +197,7 @@ function chatEls() {
 /** 让 iframe 指向内置测试页（惰性启动 Rust 本地服务并把代理指向当前模型端口） */
 async function loadChatFrame() {
   var seq = ++loadSeq;
+  clearLoadWatch();
   var els = chatEls();
   if (!els.frame || !els.hint) return;
   var st = S();
@@ -135,8 +209,7 @@ async function loadChatFrame() {
     framedModelId = null;
     els.frame.removeAttribute("src");
     els.frame.style.display = "none";
-    els.hint.style.display = "flex";
-    els.hint.textContent = _t("请先在首页启动模型，启动后即可在此对话测试");
+    showHint(els, _t("请先在首页启动模型，启动后即可在此对话测试"));
     return;
   }
 
@@ -154,9 +227,8 @@ async function loadChatFrame() {
     chatFrameUrl = "";
     els.frame.removeAttribute("src");
     els.frame.style.display = "none";
-    els.hint.style.display = "flex";
-    els.hint.textContent = _t("当前模型为音视频生成模型，请通过视频生成 API 调用：") +
-      "http://" + location.hostname + ":" + port + "/v1/videos（异步任务，详见部署文档）";
+    showHint(els, _t("当前模型为音视频生成模型，请通过视频生成 API 调用：") +
+      "http://" + location.hostname + ":" + port + "/v1/videos（异步任务，详见部署文档）");
     return;
   }
 
@@ -165,21 +237,37 @@ async function loadChatFrame() {
   try {
     var model = (st.modelList || []).find(function(m) { return m.model_id === modelId; });
     var vision = !!(model && model.support_images);
-    var testPort = await invoke()("start_test_ui", { port: port, modelId: modelId, vision: vision });
+    await timeoutOf(
+      invoke()("start_test_ui", { port: port, modelId: modelId, vision: vision }),
+      10000,
+      _t("start_test_ui 10 秒未返回（服务端未响应）")
+    );
     if (seq !== loadSeq) return;
+    if (!(await proxyReady(els, seq))) return;
     // 同源挂载（spec D4）：端口来自服务端，主机名取当前页面
     var url = location.origin + "/test-ui/";
     chatFrameUrl = url;
     framedModelId = modelId;
+    els.frame.onload = function() {
+      if (seq !== loadSeq) return;
+      clearLoadWatch();
+      if (els.frame.getAttribute("src")) els.hint.style.display = "none";
+    };
     // 附加 cache-buster：同一地址也能强制 iframe 重新加载（SvelteKit base 按路径计算，不受 query 影响）
     els.frame.src = url + (url.indexOf("?") === -1 ? "?" : "&") + "t=" + Date.now();
     els.frame.style.display = "block";
+    loadWatchTimer = setTimeout(function() {
+      loadWatchTimer = 0;
+      if (seq !== loadSeq) return;
+      showHint(els, _t("测试页面加载超时，请点「刷新」重试，或点「在浏览器中打开」直接访问：") + chatFrameUrl);
+    }, 25000);
   } catch (e) {
     if (seq !== loadSeq) return;
+    clearLoadWatch();
     framedModelId = null;
+    els.frame.removeAttribute("src");
     els.frame.style.display = "none";
-    els.hint.style.display = "flex";
-    els.hint.textContent = _t("测试页面加载失败: ") + e;
+    showHint(els, _t("测试页面加载失败: ") + e);
   }
 }
 
@@ -197,18 +285,14 @@ function handleTauriEvent(type, payload) {
 
 export default {
   template,
-  mount(root) {
+  async mount(root) {
     root.innerHTML = template;
 
     var els = chatEls();
-    if (els.frame) {
-      els.frame.addEventListener("load", function() {
-        if (els.frame.getAttribute("src")) els.hint.style.display = "none";
-      });
-    }
     if (els.reload) {
       els.reload.addEventListener("click", function() {
         framedModelId = null;
+        clearLoadWatch();
         loadChatFrame();
       });
     }
@@ -218,8 +302,11 @@ export default {
       });
     }
 
+    await syncRunningState();
     loadChatFrame();
   },
-  unmount() {},
+  unmount() {
+    clearLoadWatch();
+  },
   handleTauriEvent: handleTauriEvent
 };

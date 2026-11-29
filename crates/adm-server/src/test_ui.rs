@@ -11,7 +11,7 @@ use axum::http::{header, Request, Response, StatusCode};
 use futures_util::{Stream, StreamExt};
 use include_dir::{include_dir, Dir};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// 内嵌的 llama-ui 静态构建产物
 static UI_DIR: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/ui");
@@ -32,6 +32,8 @@ static TARGET: OnceLock<Arc<Mutex<ProxyTarget>>> = OnceLock::new();
 static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 /// 主服务监听端口（start_test_ui 返回给前端拼 iframe 地址）
 static MAIN_PORT: OnceLock<u16> = OnceLock::new();
+/// 服务端真实运行态：`start_test_ui` 未调用（直接打开 `/test-ui/`）或绑定被清掉时兜底
+static CTX: OnceLock<Arc<adm_core::Ctx>> = OnceLock::new();
 
 fn target() -> Arc<Mutex<ProxyTarget>> {
     TARGET
@@ -39,12 +41,37 @@ fn target() -> Arc<Mutex<ProxyTarget>> {
         .clone()
 }
 
+/// 记录运行上下文（由 `serve()` 在启动时调用）
+pub fn set_ctx(ctx: Arc<adm_core::Ctx>) {
+    let _ = CTX.set(ctx);
+}
+
+/// 解析代理目标：优先用前端绑定（可携带 vision），否则回落到服务端真实运行态。
+/// 直接打开 `/test-ui/`、新标签页打开、其它标签页调用 `stop_test_ui` 后仍能工作。
+fn resolve_target() -> (Option<u16>, Option<String>, bool) {
+    let (port, model_id, vision) = {
+        let t = target();
+        let g = t.lock().unwrap_or_else(|e| e.into_inner());
+        (g.port, g.model_id.clone(), g.vision)
+    };
+    if port.is_some() {
+        return (port, model_id, vision);
+    }
+    let Some(ctx) = CTX.get() else {
+        return (None, None, false);
+    };
+    let port = ctx.running_port.lock().ok().and_then(|g| *g);
+    let model_id = ctx.running_model_id.lock().ok().and_then(|g| g.clone());
+    (port, model_id, false)
+}
+
 /// 本机回环 HTTP 客户端：不走系统代理、不设整体超时（长响应/流式对话）
 fn http_client() -> &'static reqwest::Client {
     CLIENT.get_or_init(|| {
-        // 默认无整体超时（长对话/流式场景）；connect 阶段失败由内核快速返回
+        // 不设整体超时（长对话/流式场景）；只限制 connect，避免模型端口不可达时长期挂起
         reqwest::Client::builder()
             .no_proxy()
+            .connect_timeout(Duration::from_secs(3))
             .build()
             .expect("build test_ui http client")
     })
@@ -109,22 +136,19 @@ fn strip_prefix(uri: &axum::http::Uri, prefix: &str) -> String {
 // ===== /props：llama.cpp 兼容层 =====
 
 async fn props_shim() -> Response<Body> {
-    let (port, model_id, vision) = {
-        let t = target();
-        let g = t.lock().unwrap_or_else(|e| e.into_inner());
-        (g.port, g.model_id.clone(), g.vision)
-    };
+    let (port, model_id, vision) = resolve_target();
     let Some(port) = port else {
         return json_error(StatusCode::SERVICE_UNAVAILABLE, "没有正在运行的模型");
     };
 
     let mut model = model_id.unwrap_or_else(|| "model".to_string());
     let mut n_ctx: u64 = 32768;
-    if let Ok(resp) = http_client()
+    // 模型端口可能「TCP 已接受但迟迟不响应」（权重加载中 / 事件循环卡住）：
+    // 限时探测，避免 /props 挂住导致 llama-ui 永久停在加载态
+    let probe = http_client()
         .get(format!("http://127.0.0.1:{}/v1/models", port))
-        .send()
-        .await
-    {
+        .send();
+    if let Ok(Ok(resp)) = tokio::time::timeout(Duration::from_secs(3), probe).await {
         if let Ok(value) = resp.json::<serde_json::Value>().await {
             if let Some(first) = value.get("data").and_then(|d| d.get(0)) {
                 if let Some(id) = first.get("id").and_then(|v| v.as_str()) {
@@ -230,11 +254,7 @@ const PROPS_TEMPLATE: &str = r#"{
 // ===== 反向代理（/v1/*） =====
 
 async fn proxy_to_model(req: Request<Body>) -> Response<Body> {
-    let port = {
-        let t = target();
-        let g = t.lock().unwrap_or_else(|e| e.into_inner());
-        g.port
-    };
+    let (port, _, _) = resolve_target();
     let Some(port) = port else {
         return json_error(StatusCode::SERVICE_UNAVAILABLE, "没有正在运行的模型");
     };
@@ -817,6 +837,43 @@ mod tests {
         assert_eq!(chunk["timings"]["cache_n"], 3);
         assert!(chunk["timings"]["prompt_ms"].as_u64().is_some());
         assert!(chunk["timings"]["predicted_ms"].as_u64().unwrap_or(0) >= 1);
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_running_state_when_not_bound() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let ctx = test_ctx();
+        set_ctx(ctx.clone());
+        stop();
+        assert_eq!(resolve_target().0, None, "无绑定且无运行态时应为 None");
+
+        *ctx.running_port.lock().unwrap() = Some(18999);
+        *ctx.running_model_id.lock().unwrap() = Some("ctx-model".to_string());
+        let (port, model_id, vision) = resolve_target();
+        assert_eq!(port, Some(18999), "直接打开 /test-ui/ 时应回落到服务端运行态");
+        assert_eq!(model_id.as_deref(), Some("ctx-model"));
+        assert!(!vision);
+
+        // 前端显式绑定优先（vision 只存在于显式绑定）
+        start(Some(18998), Some("bound-model".to_string()), true);
+        let (port, model_id, vision) = resolve_target();
+        assert_eq!(port, Some(18998));
+        assert_eq!(model_id.as_deref(), Some("bound-model"));
+        assert!(vision);
+
+        stop();
+        *ctx.running_port.lock().unwrap() = None;
+        *ctx.running_model_id.lock().unwrap() = None;
+    }
+
+    fn test_ctx() -> Arc<adm_core::Ctx> {
+        let dir = std::env::temp_dir().join("adm-test-ctx");
+        adm_core::Ctx::new(adm_core::Paths {
+            data: dir.clone(),
+            models: dir.join("models"),
+            logs: dir.join("logs"),
+            config: dir.join("config.json"),
+        })
     }
 
     #[tokio::test]

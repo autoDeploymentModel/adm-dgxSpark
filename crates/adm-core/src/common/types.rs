@@ -222,48 +222,9 @@ pub struct VllmArgs {
     /// docker --shm-size
     #[serde(default = "default_vllm_shm")]
     pub shm_size: String,
-    /// 张量并行大小
-    #[serde(default)]
-    pub tensor_parallel_size: i64,
-    /// GPU 显存利用率（0.0-1.0，0 = 自动）
-    #[serde(default)]
-    pub gpu_memory_utilization: f32,
-    /// 量化方法（空 = 不指定，自动从 config 解析）
-    #[serde(default)]
-    pub quantization: String,
-    /// KV cache 数据类型（auto/fp8/fp8_e4m3/bf16）
-    #[serde(default)]
-    pub kv_cache_dtype: String,
     /// 分布式执行后端（ray/mp，空 = 单机）
     #[serde(default)]
     pub distributed_executor_backend: String,
-    /// 加载格式（safetensors/instanttensor/auto；空 = 不指定，使用 vLLM 默认）
-    #[serde(default)]
-    pub load_format: String,
-    /// Block size（DeepSeek V4 推荐 256）
-    #[serde(default = "default_vllm_block_size")]
-    pub block_size: i64,
-    /// Tokenizer 模式（deepseek_v4 等）
-    #[serde(default)]
-    pub tokenizer_mode: String,
-    /// 工具调用 parser
-    #[serde(default)]
-    pub tool_call_parser: String,
-    /// 推理 parser
-    #[serde(default)]
-    pub reasoning_parser: String,
-    /// 自动工具选择
-    #[serde(default = "default_true")]
-    pub enable_auto_tool_choice: bool,
-    /// 信任远程代码
-    #[serde(default = "default_true")]
-    pub trust_remote_code: bool,
-    /// 最大并发序列数（0 = 自动）
-    #[serde(default)]
-    pub max_num_seqs: i64,
-    /// 单批最大 Token 数（0 = 自动，-1 = 禁用）
-    #[serde(default)]
-    pub max_num_batched_tokens: i64,
     /// 额外参数（每行一个 `key=value`，原样拼成 --key value 追加到命令尾部）
     #[serde(default)]
     pub extra_args: String,
@@ -274,14 +235,6 @@ pub struct VllmArgs {
 
 fn default_vllm_shm() -> String {
     "64g".to_string()
-}
-
-fn default_vllm_block_size() -> i64 {
-    256
-}
-
-fn default_true() -> bool {
-    true
 }
 
 #[derive(Serialize, Clone)]

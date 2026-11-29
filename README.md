@@ -208,7 +208,7 @@ adm-dgxSpark version                             打印版本
 | `engine_command` / `engine_ready_patterns` / `engine_ready_probe` | 自定义容器入口 / 就绪关键字 / HTTP 就绪探针 |
 | `support_video` / `hidden_in_list` | 标记视频模型 / 不在列表显示（如 ComfyUI 条目） |
 
-设置页「模型启动参数」可配置 shm_size / tp / gpu-memory-utilization / quantization / kv-cache-dtype / load-format 等常用项，并以 `extra_args`、`extra_env` 兜底；SGLang 只映射安全子集，其余配方交给清单。
+设置页「模型启动参数」仅保留最大上下文长度 / 共享内存 / 监听端口，并以 `extra_args`、`extra_env` 兜底；TP、显存占比、量化、KV Cache、调度、parser 等推理参数全部以模型清单 `vllm_flags` 为准（远程配置唯一权威源）。
 
 > ⚠️ 镜像来源决定参数权威：spark-arena/eugr 定制镜像以 [eugr/spark-vllm-docker](https://github.com/eugr/spark-vllm-docker) 为准，官方镜像以 [docs.vllm.ai](https://docs.vllm.ai) 与镜像内 `vllm serve --help` 为准；SGLang 以官方文档与 `sglang.launch_server --help` 为准。**多机模式不要手动写 `--distributed-executor-backend` / `--nnodes` / `--node-rank` / `--master-addr`**，这些由后端自动追加。
 

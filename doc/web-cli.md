@@ -124,7 +124,8 @@ RPC 成功：`{"ok":true,"data":...}`；失败：`{"ok":false,"code":"...","erro
 | 浏览器 401 | token 错误/会话过期：重新登录；`adm-dgxSpark token` 查看；错 5 次会限速 10s |
 | 页面能开但数据不刷新 | SSE 被反代缓冲：`proxy_buffering off`、`X-Accel-Buffering: no`；确认 `/api/events` 返回 `text/event-stream` |
 | Docker 权限不足 | `adm-dgxSpark doctor` 看提示；设置页「一键修复」或按页面给出的 `usermod/chgrp/chmod` 命令执行后复检 |
-| 测试页 503 | 模型未运行或已停止；启动模型后重新打开测试页 |
+| 测试页 503 | 模型未运行或已停止；启动模型后重新打开测试页。直接打开 `/test-ui/` 时服务端会按真实运行态转发（无需先打开控制台测试页）；仍 503 说明后端确实没有运行中的模型 |
+| 测试页一直停在加载中 | 现在分别在 `start_test_ui`（10s）、`/test-ui/props`（8s）、iframe 导航（25s）设了超时并显示原因；按提示确认模型已完全启动后点「刷新」，或用「在浏览器中打开」 |
 | 下载/启动请求超时 | 进度以 SSE 为准；反代需 `proxy_read_timeout 3600s` |
 | 数据目录属主错乱 | 不要用 root 跑服务；`sudo chown -R $USER <data>` |
 

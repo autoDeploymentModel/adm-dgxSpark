@@ -301,96 +301,6 @@ const template = `
         </div>
 
         <div class="param-group">
-          <div class="param-group-title">${_t("vLLM 基础参数")}</div>
-          <div class="param-row">
-            <div class="param-label">${_t("加载格式")}<div class="param-key">--load-format</div></div>
-            <div class="param-input">
-              <select id="sg_load_format">
-                <option value="">${_t("不指定（vLLM 默认）")}</option>
-                <option value="safetensors">safetensors</option>
-                <option value="instanttensor">instanttensor</option>
-                <option value="auto">auto</option>
-              </select>
-            </div>
-          </div>
-          <div class="param-row">
-            <div class="param-label">${_t("Block Size")}<div class="param-key">--block-size</div></div>
-            <div class="param-input"><input type="number" id="sg_block_size" value="256" min="0"></div>
-          </div>
-          <div class="param-row">
-            <div class="param-label">${_t("Tokenizer 模式")}<div class="param-key">--tokenizer-mode</div></div>
-            <div class="param-input"><input type="text" id="sg_tokenizer_mode" placeholder="deepseek_v4"></div>
-          </div>
-          <div class="param-row">
-            <div class="param-label">${_t("工具解析器")}<div class="param-key">--tool-call-parser</div></div>
-            <div class="param-input"><input type="text" id="sg_tool_parser" placeholder="deepseek_v4"></div>
-          </div>
-          <div class="param-row">
-            <div class="param-label">${_t("推理解析器")}<div class="param-key">--reasoning-parser</div></div>
-            <div class="param-input"><input type="text" id="sg_reasoning_parser" placeholder="deepseek_v4"></div>
-          </div>
-          <div class="param-row">
-            <div class="param-label">${_t("自动工具选择")}<div class="param-key">--enable-auto-tool-choice</div></div>
-            <div class="param-input"><div class="checkbox-wrap"><input type="checkbox" id="sg_auto_tool_choice" checked></div></div>
-          </div>
-          <div class="param-row">
-            <div class="param-label">${_t("信任远程代码")}<div class="param-key">--trust-remote-code</div></div>
-            <div class="param-input"><div class="checkbox-wrap"><input type="checkbox" id="sg_trust_remote" checked></div></div>
-          </div>
-        </div>
-
-        <div class="param-group">
-          <div class="param-group-title">${_t("推理参数")}</div>
-          <div class="param-row">
-            <div class="param-label">${_t("张量并行")}<div class="param-key">--tensor-parallel-size</div></div>
-            <div class="param-input"><input type="number" id="sg_tp" value="1" min="1"><div class="param-desc">${_t("单机多卡时拆分模型权重到多张 GPU（如 2 张卡填 2）；单卡填 1。2 台 Spark 跨机部署需要多节点模式，当前版本暂不支持")}</div></div>
-          </div>
-          <div class="param-row">
-            <div class="param-label">${_t("GPU 显存利用率")}<div class="param-key">--gpu-memory-utilization</div></div>
-            <div class="param-input"><input type="number" id="sg_gpu_mem_util" value="0" min="0" max="1" step="0.01"><div class="param-desc">${_t("0 = 自动；KV 缓存池/权重内存占比，OOM 时调小")}</div></div>
-          </div>
-          <div class="param-row">
-            <div class="param-label">${_t("量化方法")}<div class="param-key">--quantization</div></div>
-            <div class="param-input">
-              <select id="sg_quant">
-                <option value="">${_t("不指定（自动从 config 解析）")}</option>
-                <option value="deepseek_v4_fp8">deepseek_v4_fp8</option>
-                <option value="fp8">fp8</option>
-                <option value="mxfp8">mxfp8</option>
-                <option value="nvfp4">nvfp4</option>
-                <option value="awq">awq</option>
-                <option value="gptq">gptq</option>
-                <option value="compressed-tensors">compressed-tensors</option>
-              </select>
-              <div class="param-desc">${_t("预量化模型（如 unsloth NVFP4）无需指定，加载时自动识别")}</div>
-            </div>
-          </div>
-        </div>
-
-        <div class="param-group">
-          <div class="param-group-title">${_t("KV Cache 与调度")}</div>
-          <div class="param-row">
-            <div class="param-label">${_t("KV Cache 类型")}<div class="param-key">--kv-cache-dtype</div></div>
-            <div class="param-input">
-              <select id="sg_kv_dtype">
-                <option value="">${_t("auto（默认）")}</option>
-                <option value="fp8">fp8</option>
-                <option value="fp8_e4m3">fp8_e4m3</option>
-                <option value="bf16">bf16</option>
-              </select>
-            </div>
-          </div>
-          <div class="param-row">
-            <div class="param-label">${_t("最大并发序列数")}<div class="param-key">--max-num-seqs</div></div>
-            <div class="param-input"><input type="number" id="sg_max_seqs" value="0" min="0"><div class="param-desc">${_t("0 = 自动")}</div></div>
-          </div>
-          <div class="param-row">
-            <div class="param-label">${_t("单批最大 Token 数")}<div class="param-key">--max-num-batched-tokens</div></div>
-            <div class="param-input"><input type="number" id="sg_max_batched_tokens" value="0" min="-1"><div class="param-desc">${_t("0 = 自动，-1 = 禁用；长提示词 OOM 时调小（如 4096）")}</div></div>
-          </div>
-        </div>
-
-        <div class="param-group">
           <div class="param-group-title">${_t("更多启动参数")}</div>
           <div class="param-row" style="align-items:flex-start;">
             <div class="param-label">${_t("额外参数")}<div class="param-key">extra_args</div></div>
@@ -1120,24 +1030,9 @@ async function fillMultiNodeArgsForm(m) {
 }
 
 function getVllmArgsFromForm() {
-  const num = function (id) { return parseInt(document.getElementById(id).value) || 0; };
   const str = function (id) { const el = document.getElementById(id); return el ? el.value.trim() : ""; };
-  const bool = function (id) { const el = document.getElementById(id); return el ? el.checked : false; };
   return {
     shm_size: str("vllm_shm"),
-    tensor_parallel_size: num("sg_tp") || 1,
-    gpu_memory_utilization: parseFloat(document.getElementById("sg_gpu_mem_util").value) || 0,
-    quantization: str("sg_quant"),
-    kv_cache_dtype: str("sg_kv_dtype"),
-    load_format: str("sg_load_format"),
-    block_size: num("sg_block_size"),
-    tokenizer_mode: str("sg_tokenizer_mode"),
-    tool_call_parser: str("sg_tool_parser"),
-    reasoning_parser: str("sg_reasoning_parser"),
-    enable_auto_tool_choice: bool("sg_auto_tool_choice"),
-    trust_remote_code: bool("sg_trust_remote"),
-    max_num_seqs: num("sg_max_seqs"),
-    max_num_batched_tokens: parseInt(document.getElementById("sg_max_batched_tokens").value) || 0,
     extra_args: str("sg_extra_args").trim(),
     extra_env: str("sg_extra_env").trim(),
   };
@@ -1146,21 +1041,7 @@ function getVllmArgsFromForm() {
 function fillVllmArgsForm(a) {
   const v = a || {};
   const set = function (id, val) { const el = document.getElementById(id); if (el) el.value = val; };
-  const setB = function (id, val) { const el = document.getElementById(id); if (el) el.checked = !!val; };
   set("vllm_shm", v.shm_size || "");
-  set("sg_tp", v.tensor_parallel_size || 1);
-  set("sg_gpu_mem_util", v.gpu_memory_utilization || 0);
-  set("sg_quant", v.quantization || "");
-  set("sg_kv_dtype", v.kv_cache_dtype || "");
-  set("sg_load_format", v.load_format || "");
-  set("sg_block_size", v.block_size || 256);
-  set("sg_tokenizer_mode", v.tokenizer_mode || "");
-  set("sg_tool_parser", v.tool_call_parser || "");
-  set("sg_reasoning_parser", v.reasoning_parser || "");
-  setB("sg_auto_tool_choice", v.enable_auto_tool_choice !== false);
-  setB("sg_trust_remote", v.trust_remote_code !== false);
-  set("sg_max_seqs", v.max_num_seqs || 0);
-  set("sg_max_batched_tokens", v.max_num_batched_tokens == null ? 0 : v.max_num_batched_tokens);
   set("sg_extra_args", v.extra_args || "");
   set("sg_extra_env", v.extra_env || "");
 }
@@ -1211,7 +1092,7 @@ function resetParams() {
 function autoSave() { saveParams(); }
 
 function setupAutoSave() {
-  ["ctx_size", "port", "vllm_shm", "sg_tp", "sg_gpu_mem_util", "sg_quant", "sg_kv_dtype", "sg_load_format", "sg_block_size", "sg_tokenizer_mode", "sg_tool_parser", "sg_reasoning_parser", "sg_auto_tool_choice", "sg_trust_remote", "sg_max_seqs", "sg_max_batched_tokens", "sg_extra_args", "sg_extra_env",
+  ["ctx_size", "port", "vllm_shm", "sg_extra_args", "sg_extra_env",
    "multi_enabled", "multi_dist_port", "multi_extra_env", "proxy_url"].forEach(function (id) {
     var el = document.getElementById(id);
     if (el) el.addEventListener("change", autoSave);

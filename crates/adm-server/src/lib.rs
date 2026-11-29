@@ -56,6 +56,8 @@ pub async fn serve(opts: ServeOptions) -> Result<(), AppError> {
     let paths = Paths::resolve()?;
     adm_core::common::utils::logger::init();
     let ctx = Ctx::new(paths);
+    // 测试页代理兜底：直接打开 /test-ui/ 时按服务端真实运行态转发
+    test_ui::set_ctx(ctx.clone());
 
     let auth = auth::Auth::load(&ctx.paths.data, &opts)?;
     let web = static_files::StaticSource::new(opts.web_dir.clone())?;
