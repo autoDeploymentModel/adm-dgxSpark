@@ -701,6 +701,126 @@ pub(crate) async fn hfd_fetch_repo_to(
     .await
 }
 
+/// ModelScope 社区镜像（国内加速）仓库文件下载：
+/// `https://www.modelscope.cn/models/<repo>/resolve/<revision>/<file>` 逐文件走
+/// `download_with_resume`（Range 断点续传，临时文件 `<file>.part`），并发送 `download-progress`
+/// 事件（与模型下载同形状：`model_id/progress/speed/file/type=model`）。
+/// 已存在且大小正确的文件跳过；不写 `.done`、不拉镜像、不发 download-complete；
+/// 调用方负责文件大小/非空校验与重试。
+pub(crate) async fn modelscope_fetch_repo_to(
+    app: &Arc<Ctx>,
+    model_id: &str,
+    repo: &str,
+    revision: &str,
+    files: &[(&str, u64)],
+    dest_dir: &std::path::Path,
+) -> Result<(), AppError> {
+    let http = crate::common::utils::proxy::build_download_http(app, None).await?;
+    std::fs::create_dir_all(dest_dir)
+        .map_err(|e| AppError::msg(format!("创建目录失败 {}: {}", dest_dir.display(), e)))?;
+    let _guard = DownloadCleanupGuard {
+        h: app.clone(),
+        id: model_id.to_string(),
+    };
+    let known_total: u64 = files.iter().map(|(_, size)| *size).sum();
+    let mut done_bytes: u64 = 0;
+    crate::common::utils::logger::write_log(
+        "INFO",
+        "DOWNLOAD",
+        &format!(
+            "[{}] ModelScope 下载 {} @ {}（{} 个文件）→ {}",
+            model_id,
+            repo,
+            revision,
+            files.len(),
+            dest_dir.display()
+        ),
+    );
+    if let Some(&(first, _)) = files.first() {
+        app.emit(
+            "download-progress",
+            serde_json::json!({ "model_id": model_id, "progress": 0u8, "file": first, "type": "model" }),
+        )
+        .ok();
+    }
+    for &(name, size) in files {
+        let final_path = dest_dir.join(name);
+        let part_path = dest_dir.join(format!("{}.part", name));
+        let final_ok = std::fs::metadata(&final_path)
+            .map(|m| if size > 0 { m.len() == size } else { m.len() > 0 })
+            .unwrap_or(false);
+        if final_ok {
+            let _ = std::fs::remove_file(&part_path);
+            done_bytes += size;
+            continue;
+        }
+        // 与预期不符的残留直接清掉，避免 download_with_resume 把半成品当已完成
+        if final_path.exists() {
+            let _ = std::fs::remove_file(&final_path);
+        }
+        let existing_part = std::fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+        let speed_tracker = std::sync::Mutex::new(SpeedTracker::from_existing(existing_part));
+        let app_c = app.clone();
+        let mid = model_id.to_string();
+        let fname = name.to_string();
+        let url = modelscope_resolve_url(repo, revision, name);
+        let base = done_bytes;
+        let total = known_total;
+        download_with_resume(
+            &http.client,
+            &url,
+            &final_path,
+            &part_path,
+            http.mirror_policy,
+            None,
+            |progress, downloaded, _total| {
+                let speed = {
+                    let mut st = speed_tracker.lock().unwrap_or_else(|e| e.into_inner());
+                    st.update(downloaded)
+                };
+                // 总体进度：已完成文件字节 + 当前文件按预期字节折算（元数据文件权重 0，可忽略）
+                let overall = if total > 0 {
+                    let cur = if size > 0 {
+                        size as f64 * progress as f64 / 100.0
+                    } else {
+                        0.0
+                    };
+                    (((base as f64 + cur) * 100.0 / total as f64).min(99.0)) as u8
+                } else {
+                    0
+                };
+                app_c
+                    .emit(
+                        "download-progress",
+                        serde_json::json!({
+                            "model_id": &mid,
+                            "progress": overall,
+                            "speed": speed,
+                            "file": &fname,
+                            "type": "model",
+                        }),
+                    )
+                    .ok();
+                if let Ok(mut map) = app_c.st().downloading_progress.lock() {
+                    map.insert(mid.clone(), overall);
+                }
+            },
+        )
+        .await
+        .map_err(|e| AppError::msg(format!("ModelScope 文件 {} 下载失败: {}", name, e)))?;
+        done_bytes += size;
+    }
+    Ok(())
+}
+
+/// ModelScope 文件下载地址（公开仓库匿名可访问；大文件由服务端 302 到 CDN）
+fn modelscope_resolve_url(repo: &str, revision: &str, file: &str) -> String {
+    format!(
+        "https://www.modelscope.cn/models/{}/resolve/{}/{}",
+        repo, revision, file
+    )
+}
+
 /// 单个仓库的 hfd 执行结果
 enum HfdOutcome {
     /// 子进程已结束（退出码由调用方判断）
@@ -5748,5 +5868,19 @@ mod tests {
         assert!(HFD_ROTATE_AFTER_SECS >= 1800);
         assert!(HFD_ARIA2_CONNECTIONS.parse::<u32>().unwrap() <= 4);
         assert!(HFD_ARIA2_CONCURRENT_FILES.parse::<u32>().unwrap() <= 2);
+    }
+
+    /// ModelScope 下载地址：公开仓库 resolve 路径 + revision/file 原样拼接
+    #[test]
+    fn modelscope_resolve_url_shape() {
+        let u = modelscope_resolve_url(
+            "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+            "master",
+            "config.json",
+        );
+        assert_eq!(
+            u,
+            "https://www.modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/master/config.json"
+        );
     }
 }

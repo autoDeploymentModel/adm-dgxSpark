@@ -25,11 +25,14 @@ use crate::ctx::Ctx;
 const ENGRAM_ID: &str = "deepseek-ai/DeepSeek-V4.1-Flash-1214";
 const ENGRAM_REV: &str = "1589ebaad349c28fa53ee02584ff0b48c1728522";
 const ENGRAM_REV8: &str = "1589ebaa";
+/// ModelScope 社区镜像（国内直连）Engram 仓库修订：与 HF 同名仓库，文件大小/sha256 与
+/// `ENGRAM_REV` 一致；ModelScope 未发布同 hash 修订，使用 `master`（内容漂移由分片字节数校验兜底）。
+const ENGRAM_MODELSCOPE_REVISION: &str = "master";
 const ENGRAM_SHARDS: [(&str, u64); 2] = [
     ("model-00047-of-00048.safetensors", 101535150936),
     ("model-00048-of-00048.safetensors", 101537926640),
 ];
-/// Engram 源分片下载尝试次数（含首次）：hfd 偶尔退出码 0 但分片被截断（Xet/镜像链路），
+/// Engram 源分片下载尝试次数（含首次）：下载链路偶发截断/中断，
 /// 校验不符时清理损坏分片后自动重下一次。
 const ENGRAM_FETCH_MAX_ATTEMPTS: u32 = 2;
 const ENGINE_LABEL_FIXED: &str = "ashhart/TensorFold@83b5b7f18657";
@@ -1921,11 +1924,11 @@ struct EngramSrcCheck {
 }
 
 /// 巡检 `<data>/tensorfold/cache/engram-src-<rev8>/` 并自愈损坏残留，使准备流程幂等可恢复：
-/// - 大小正确的分片与元数据保留；
-/// - 大小不符且存在 `.aria2` 控制文件 → 保留原文件，交给 hfd/aria2c 断点续传；
-/// - 大小不符（或 0 字节）且无控制文件 → 删除，交给 hfd 重新下载（避免用户手工删整个缓存目录）；
-/// - 数据文件缺失但残留孤立 `.aria2` → 删除控制文件，避免 aria2c 误用旧位图。
-/// 返回 `ready=false` 时调用方需运行 hfd 拉取。
+/// - 大小正确的分片与元数据保留（顺带清理残留 `.part` / 旧 `.aria2`）；
+/// - 大小不符（或 0 字节）的已落盘分片 → 删除（半成品无法安全续传）；
+/// - 存在 `<分片>.part` 且不超过预期大小 → 保留，交给下载器 Range 断点续传；
+/// - 超出预期大小的 `.part` / 旧 hfd `.aria2` 控制文件 → 删除。
+/// 返回 `ready=false` 时调用方需重新下载。
 fn check_and_heal_engram_src(dir: &Path) -> EngramSrcCheck {
     check_and_heal_engram_src_with(dir, &ENGRAM_SHARDS)
 }
@@ -1935,32 +1938,44 @@ fn check_and_heal_engram_src_with(dir: &Path, specs: &[(&str, u64)]) -> EngramSr
         && file_non_empty(&dir.join("model.safetensors.index.json"));
     let mut shards_ok = true;
     let mut notes = Vec::new();
-    for (name, want) in specs {
+    for &(name, want) in specs {
         let p = dir.join(name);
+        let part = dir.join(format!("{}.part", name));
         let aria2 = dir.join(format!("{}.aria2", name));
         let got = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
-        if got == *want {
+        if got == want {
+            let _ = std::fs::remove_file(&part);
+            let _ = std::fs::remove_file(&aria2);
             continue;
         }
         shards_ok = false;
-        if got == 0 {
-            let _ = std::fs::remove_file(&p);
-            if aria2.exists() {
-                let _ = std::fs::remove_file(&aria2);
-            }
-            continue;
-        }
-        if aria2.exists() {
-            notes.push(format!(
-                "Engram 分片 {} 不完整（期望 {} 字节，实际 {} 字节），检测到 .aria2 控制文件，保留断点续传",
-                name, want, got
-            ));
-        } else {
+        if got > 0 {
             let _ = std::fs::remove_file(&p);
             notes.push(format!(
                 "Engram 分片 {} 大小不符（期望 {} 字节，实际 {} 字节），已自动清理残留，将重新下载",
                 name, want, got
             ));
+        } else if p.exists() {
+            let _ = std::fs::remove_file(&p);
+        }
+        let _ = std::fs::remove_file(&aria2);
+        if let Ok(m) = std::fs::metadata(&part) {
+            if m.len() > want {
+                let _ = std::fs::remove_file(&part);
+                notes.push(format!(
+                    "Engram 续传文件 {} 超出预期大小（{} > {} 字节），已清理",
+                    part.display(),
+                    m.len(),
+                    want
+                ));
+            } else if m.len() > 0 {
+                notes.push(format!(
+                    "Engram 分片 {} 检测到未完成的续传文件（{} / {} 字节），保留断点续传",
+                    name,
+                    m.len(),
+                    want
+                ));
+            }
         }
     }
     EngramSrcCheck {
@@ -3104,14 +3119,19 @@ async fn prepare_step3_engram(
             ENGRAM_SHARDS[0].0.to_string(),
             ENGRAM_SHARDS[1].0.to_string(),
         ];
+        let files: Vec<(&str, u64)> = vec![
+            ("config.json", 0),
+            ("model.safetensors.index.json", 0),
+            ENGRAM_SHARDS[0],
+            ENGRAM_SHARDS[1],
+        ];
         tf_log(
             ctx,
             model_id,
             "INFO",
             &format!(
-                "下载 Engram 源文件（{} @ {}，hf-mirror/代理/续传）→ {}",
+                "下载 Engram 源文件（{}，ModelScope 国内镜像 master；失败回退 hf-mirror/hfd）→ {}",
                 ENGRAM_ID,
-                &ENGRAM_REV[..8],
                 layout.engram_src_dir.display()
             ),
         );
@@ -3128,15 +3148,41 @@ async fn prepare_step3_engram(
                     ),
                 );
             }
-            crate::pages::model_list::hfd_fetch_repo_to(
+            let ms_res = crate::pages::model_list::modelscope_fetch_repo_to(
                 ctx,
                 model_id,
                 ENGRAM_ID,
-                Some(ENGRAM_REV),
-                &includes,
+                ENGRAM_MODELSCOPE_REVISION,
+                &files,
                 &layout.engram_src_dir,
             )
-            .await?;
+            .await;
+            if let Err(e) = ms_res {
+                tf_log(
+                    ctx,
+                    model_id,
+                    "WARN",
+                    &format!(
+                        "ModelScope 下载 Engram 失败（{}），回退 hf-mirror/hfd 下载",
+                        e
+                    ),
+                );
+                // 清掉 ModelScope 未完成的 .part，避免与 hfd 输出混用/白占磁盘
+                for &(name, _) in &files {
+                    let _ = std::fs::remove_file(
+                        layout.engram_src_dir.join(format!("{}.part", name)),
+                    );
+                }
+                crate::pages::model_list::hfd_fetch_repo_to(
+                    ctx,
+                    model_id,
+                    ENGRAM_ID,
+                    Some(ENGRAM_REV),
+                    &includes,
+                    &layout.engram_src_dir,
+                )
+                .await?;
+            }
             last_mismatch = None;
             for (name, want) in ENGRAM_SHARDS {
                 let p = layout.engram_src_dir.join(name);
@@ -3145,8 +3191,11 @@ async fn prepare_step3_engram(
                     if last_mismatch.is_none() {
                         last_mismatch = Some((name.to_string(), want, got));
                     }
-                    // 清理损坏分片及其 .aria2 控制文件，避免下次续传继续复用坏位图
+                    // 清理损坏分片及其续传临时文件（.part / 旧 .aria2），避免下次续传复用坏数据
                     let _ = std::fs::remove_file(&p);
+                    let _ = std::fs::remove_file(
+                        layout.engram_src_dir.join(format!("{}.part", name)),
+                    );
                     let _ = std::fs::remove_file(
                         layout.engram_src_dir.join(format!("{}.aria2", name)),
                     );
@@ -3169,7 +3218,9 @@ async fn prepare_step3_engram(
         if !file_non_empty(&layout.engram_src_dir.join("model.safetensors.index.json"))
             || !file_non_empty(&layout.engram_src_dir.join("config.json"))
         {
-            bail!("Engram 元数据文件缺失（config.json / model.safetensors.index.json）：请确认 hfd 下载输出");
+            bail!(
+                "Engram 元数据文件缺失（config.json / model.safetensors.index.json）：请检查网络后重新准备"
+            );
         }
     }
 
@@ -5781,34 +5832,52 @@ mod tests {
     }
 
     #[test]
-    fn engram_src_heal_keeps_resumable_partial_with_aria2() {
+    fn engram_src_heal_keeps_resumable_part_file() {
         let dir = unique_test_dir("resume");
         seed_engram_meta(&dir);
         let specs = [("a.bin", 100u64), ("b.bin", 200u64)];
-        std::fs::write(dir.join("a.bin"), vec![1u8; 40]).unwrap();
-        std::fs::write(dir.join("a.bin.aria2"), b"ctl").unwrap();
+        std::fs::write(dir.join("a.bin.part"), vec![1u8; 40]).unwrap();
         std::fs::write(dir.join("b.bin"), vec![1u8; 200]).unwrap();
 
         let c = check_and_heal_engram_src_with(&dir, &specs);
         assert!(!c.ready);
-        assert!(dir.join("a.bin").exists());
-        assert!(dir.join("a.bin.aria2").exists());
+        assert!(dir.join("a.bin.part").exists());
         assert_eq!(c.notes.len(), 1);
         assert!(c.notes[0].contains("断点续传"), "{}", c.notes[0]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn engram_src_heal_cleans_orphan_aria2_and_zero_file() {
-        let dir = unique_test_dir("orphan");
-        let specs = [("a.bin", 100u64), ("b.bin", 100u64)];
+    fn engram_src_heal_cleans_legacy_aria2_and_oversized_part() {
+        let dir = unique_test_dir("legacy");
+        let specs = [("a.bin", 100u64), ("b.bin", 100u64), ("c.bin", 100u64)];
         std::fs::write(dir.join("a.bin.aria2"), b"ctl").unwrap();
         std::fs::write(dir.join("b.bin"), b"").unwrap();
+        std::fs::write(dir.join("c.bin.part"), vec![1u8; 120]).unwrap();
 
         let c = check_and_heal_engram_src_with(&dir, &specs);
         assert!(!c.ready);
         assert!(!dir.join("a.bin.aria2").exists());
         assert!(!dir.join("b.bin").exists());
+        assert!(!dir.join("c.bin.part").exists());
+        assert_eq!(c.notes.len(), 1);
+        assert!(c.notes[0].contains("超出预期大小"), "{}", c.notes[0]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn engram_src_heal_cleans_stale_part_when_shard_complete() {
+        let dir = unique_test_dir("stale-part");
+        seed_engram_meta(&dir);
+        let specs = [("a.bin", 100u64)];
+        std::fs::write(dir.join("a.bin"), vec![1u8; 100]).unwrap();
+        std::fs::write(dir.join("a.bin.part"), vec![1u8; 10]).unwrap();
+        std::fs::write(dir.join("a.bin.aria2"), b"ctl").unwrap();
+
+        let c = check_and_heal_engram_src_with(&dir, &specs);
+        assert!(c.ready);
+        assert!(!dir.join("a.bin.part").exists());
+        assert!(!dir.join("a.bin.aria2").exists());
         assert!(c.notes.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
