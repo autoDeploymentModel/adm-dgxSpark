@@ -1,8 +1,8 @@
 // 本地代理配置（设置页「代理」Tab 的 proxy_url）
 //
-// 三个用途共用同一份配置：
+// 用途共用同一份配置：
 //   ① 模型 / SD 文件下载：reqwest 客户端挂 Proxy，且镜像策略切 Direct（直接用源链接）；
-//   ② docker pull 子进程注入代理 env（rootless / podman 等客户端直连场景兜底）；
+//   ② docker pull / git fetch 等子进程注入代理 env（走 apply_subprocess_proxy）；
 //   ③ 标准 dockerd 拉镜像需把代理写入 daemon.json `proxies` 并重启服务
 //      （settings.rs 的 save_docker_proxy_config，复用镜像加速的提权安装/重启链路）。
 
@@ -24,7 +24,7 @@ pub async fn proxy_url(app: &Arc<Ctx>) -> String {
 }
 
 /// 日志脱敏：`scheme://user:pass@host` → `scheme://***@host`
-fn redact_proxy(raw: &str) -> String {
+pub(crate) fn redact_proxy(raw: &str) -> String {
     if let Some(pos) = raw.find("://") {
         let (scheme, rest) = raw.split_at(pos + 3);
         if let Some(at) = rest.rfind('@') {
@@ -32,6 +32,30 @@ fn redact_proxy(raw: &str) -> String {
         }
     }
     raw.to_string()
+}
+
+/// 给子进程注入设置页代理 env（git / curl 等外部网络命令用）。
+/// 代理为空返回 false 不改动；非空时同时设置大小写代理变量与本地 NO_PROXY。
+pub fn apply_subprocess_proxy(cmd: &mut tokio::process::Command, proxy: &str) -> bool {
+    let proxy = proxy.trim();
+    if proxy.is_empty() {
+        return false;
+    }
+    let no_proxy = "localhost,127.0.0.0/8,::1";
+    for key in [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ] {
+        cmd.env(key, proxy);
+    }
+    for key in ["NO_PROXY", "no_proxy"] {
+        cmd.env(key, no_proxy);
+    }
+    true
 }
 
 /// 构造 reqwest 代理（模型 / SD 文件下载客户端用）。

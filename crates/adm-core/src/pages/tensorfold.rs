@@ -46,6 +46,10 @@ const REF_PATCH_FILES: [&str; 3] = [
     "0002-deepseek-v41-family.patch",
     "0003-dsv41-literal-added-tokens.patch",
 ];
+/// 未配置设置页代理且 GitHub 直连不可达时的加速前缀候选（与 h3 构建脚本同源）。
+const GITHUB_ACCEL_PREFIXES: [&str; 2] = ["https://ghfast.top/", "https://gh-proxy.com/"];
+/// git 仓库可达性探测超时（同 h3 构建脚本的 curl -m 8）。
+const GIT_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const VISION_PORT: u16 = 18950;
 const WAIT_TIMEOUT: Duration = Duration::from_secs(2400);
 const VISION_WAIT: Duration = Duration::from_secs(300);
@@ -2500,10 +2504,139 @@ async fn local_uid_gid() -> Result<String, AppError> {
     }
 }
 
-async fn git_exec(args: &[String], timeout: Duration) -> Result<(bool, String, String), AppError> {
+async fn git_exec(
+    proxy: &str,
+    args: &[String],
+    timeout: Duration,
+) -> Result<(bool, String, String), AppError> {
     let mut c = tokio::process::Command::new("git");
     c.args(args);
+    // 无 TTY 时禁止 git 交互式等待凭据，避免不可达仓库挂起
+    c.env("GIT_TERMINAL_PROMPT", "0");
+    crate::common::utils::proxy::apply_subprocess_proxy(&mut c, proxy);
     run_cmd_timeout(&mut c, timeout).await
+}
+
+fn github_mirror_urls(repo_url: &str) -> Vec<String> {
+    GITHUB_ACCEL_PREFIXES
+        .iter()
+        .map(|prefix| format!("{}{}", prefix, repo_url))
+        .collect()
+}
+
+/// `git ls-remote` 短超时探测仓库地址是否可达（与后续 fetch 使用同一代理 env）。
+async fn git_repo_reachable(proxy: &str, url: &str) -> bool {
+    let mut c = tokio::process::Command::new("git");
+    c.args(["ls-remote", "--quiet", url, "HEAD"]);
+    c.env("GIT_TERMINAL_PROMPT", "0");
+    crate::common::utils::proxy::apply_subprocess_proxy(&mut c, proxy);
+    matches!(
+        run_cmd_timeout(&mut c, GIT_PROBE_TIMEOUT).await,
+        Ok((true, _, _))
+    )
+}
+
+/// 解析 git 拉取源顺序：
+/// - 设置页配置了代理 → 仅源站（git 走代理 env）；
+/// - 未配置代理 → 先 8s 探测 GitHub 直连，可达即用；不可达则并发探测加速器，
+///   按候选顺序返回可达者；全不可达报错并提示配置代理。
+async fn git_source_candidates(
+    ctx: &Arc<Ctx>,
+    model_id: &str,
+    proxy: &str,
+    repo_url: &str,
+    label: &str,
+) -> Result<Vec<String>, AppError> {
+    if !proxy.is_empty() {
+        return Ok(vec![repo_url.to_string()]);
+    }
+    if git_repo_reachable(proxy, repo_url).await {
+        return Ok(vec![repo_url.to_string()]);
+    }
+    let mirrors = github_mirror_urls(repo_url);
+    let probes = mirrors.iter().map(|u| git_repo_reachable(proxy, u));
+    let results = futures_util::future::join_all(probes).await;
+    let reachable: Vec<String> = mirrors
+        .into_iter()
+        .zip(results)
+        .filter_map(|(u, ok)| ok.then_some(u))
+        .collect();
+    if reachable.is_empty() {
+        let accels = GITHUB_ACCEL_PREFIXES.join(" / ");
+        tf_log(
+            ctx,
+            model_id,
+            "WARN",
+            &format!(
+                "{} 的 GitHub 直连与加速器（{}）均不可达，请在「设置 → 代理」配置代理后重试",
+                label, accels
+            ),
+        );
+        bail!(
+            "拉取{}失败：GitHub 直连与加速器（{}）均不可达，请在「设置 → 代理」配置代理后重试: {}",
+            label,
+            accels,
+            repo_url
+        );
+    }
+    tf_log(
+        ctx,
+        model_id,
+        "INFO",
+        &format!(
+            "GitHub 直连不可达，{} 自动改用加速源: {}",
+            label,
+            reachable.join(", ")
+        ),
+    );
+    Ok(reachable)
+}
+
+/// 按候选源依次 `git fetch` 指定 rev；失败自动切换下一个可达源。
+async fn git_fetch_repo(
+    ctx: &Arc<Ctx>,
+    model_id: &str,
+    proxy: &str,
+    repo_dir: &str,
+    sources: &[String],
+    rev: &str,
+    no_tags: bool,
+    label: &str,
+) -> Result<(bool, String, String), AppError> {
+    let mut last_out = String::new();
+    let mut last_err = String::new();
+    for (i, src) in sources.iter().enumerate() {
+        if i > 0 {
+            tf_log(
+                ctx,
+                model_id,
+                "WARN",
+                &format!(
+                    "{} 从 {} 拉取失败，切换备用源 {} 重试",
+                    label,
+                    sources[i - 1],
+                    src
+                ),
+            );
+        }
+        let mut args: Vec<String> = vec![
+            "-C".into(),
+            repo_dir.into(),
+            "fetch".into(),
+            "-q".into(),
+        ];
+        if no_tags {
+            args.push("--no-tags".into());
+        }
+        args.extend(["--depth".into(), "1".into(), src.clone(), rev.to_string()]);
+        let (ok, out, err) = git_exec(proxy, &args, Duration::from_secs(600)).await?;
+        if ok {
+            return Ok((true, out, err));
+        }
+        last_out = out;
+        last_err = err;
+    }
+    Ok((false, last_out, last_err))
 }
 
 async fn tar_exec(args: &[String], timeout: Duration) -> Result<(bool, String, String), AppError> {
@@ -3357,6 +3490,18 @@ async fn ensure_tf_ref_tree(
     let tmp = layout.refs_dir.join(format!("tf-{}.tmp", &REF_TF_REV[..8]));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
+    let proxy = crate::common::utils::proxy::proxy_url(ctx).await;
+    if !proxy.is_empty() {
+        tf_log(
+            ctx,
+            model_id,
+            "INFO",
+            &format!(
+                "拉取参考树 git 自动走设置页代理: {}",
+                crate::common::utils::proxy::redact_proxy(&proxy)
+            ),
+        );
+    }
     tf_log(
         ctx,
         model_id,
@@ -3372,12 +3517,13 @@ async fn ensure_tf_ref_tree(
     let cleanup = |tmp: &Path| {
         let _ = std::fs::remove_dir_all(tmp);
     };
-    let (ok, out, err) = git_exec(&svec(&["init", "-q", &tmp_s]), Duration::from_secs(30)).await?;
+    let (ok, out, err) = git_exec(&proxy, &svec(&["init", "-q", &tmp_s]), Duration::from_secs(30)).await?;
     if !ok {
         cleanup(&tmp);
         bail!("git init 失败: {} {}", out, err);
     }
     if let Err(e) = git_exec(
+        &proxy,
         &svec(&["-C", &tmp_s, "-c", "core.autocrlf=false", "remote", "add", "origin", REF_TF_REPO]),
         Duration::from_secs(30),
     )
@@ -3386,9 +3532,22 @@ async fn ensure_tf_ref_tree(
         cleanup(&tmp);
         return Err(e);
     }
-    let (ok, out, err) = git_exec(
-        &svec(&["-C", &tmp_s, "fetch", "-q", "--depth", "1", "origin", REF_TF_REV]),
-        Duration::from_secs(600),
+    let tf_sources = match git_source_candidates(ctx, model_id, &proxy, REF_TF_REPO, "TensorFold 参考树").await {
+        Ok(s) => s,
+        Err(e) => {
+            cleanup(&tmp);
+            return Err(e);
+        }
+    };
+    let (ok, out, err) = git_fetch_repo(
+        ctx,
+        model_id,
+        &proxy,
+        &tmp_s,
+        &tf_sources,
+        REF_TF_REV,
+        false,
+        "TensorFold 参考树",
     )
     .await?;
     if !ok {
@@ -3402,7 +3561,7 @@ async fn ensure_tf_ref_tree(
         vec!["-C", &tmp_s, "-c", "core.autocrlf=false", "checkout", "-q", "--detach", "FETCH_HEAD"],
     ] {
         let args_s = args.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let (ok, out, err) = git_exec(&args_s, Duration::from_secs(300)).await?;
+        let (ok, out, err) = git_exec(&proxy, &args_s, Duration::from_secs(300)).await?;
         if !ok {
             cleanup(&tmp);
             bail!("检出 TensorFold 参考树失败: {}", truncate_lines(&format!("{}\n{}", out, err), 5));
@@ -3412,11 +3571,24 @@ async fn ensure_tf_ref_tree(
     let rec = tmp.join(".rec");
     std::fs::create_dir_all(&rec)?;
     let rec_s = rec.to_string_lossy().to_string();
-    let (ok, _, _) = git_exec(&svec(&["init", "-q", &rec_s]), Duration::from_secs(30)).await?;
+    let (ok, _, _) = git_exec(&proxy, &svec(&["init", "-q", &rec_s]), Duration::from_secs(30)).await?;
     if ok {
-        let (ok, out, err) = git_exec(
-            &svec(&["-C", &rec_s, "fetch", "-q", "--no-tags", "--depth", "1", REF_RECIPE_REPO, REF_PATCHES_REV]),
-            Duration::from_secs(600),
+        let rec_sources = match git_source_candidates(ctx, model_id, &proxy, REF_RECIPE_REPO, "参考补丁仓库").await {
+            Ok(s) => s,
+            Err(e) => {
+                cleanup(&tmp);
+                return Err(e);
+            }
+        };
+        let (ok, out, err) = git_fetch_repo(
+            ctx,
+            model_id,
+            &proxy,
+            &rec_s,
+            &rec_sources,
+            REF_PATCHES_REV,
+            true,
+            "参考补丁仓库",
         )
         .await?;
         if !ok {
@@ -3431,6 +3603,7 @@ async fn ensure_tf_ref_tree(
     std::fs::create_dir_all(&patches_dir)?;
     let tar_path = tmp.join(".patches.tar");
     let (ok, out, err) = git_exec(
+        &proxy,
         &svec(&[
             "-C",
             &rec_s,
@@ -3463,6 +3636,7 @@ async fn ensure_tf_ref_tree(
     for p in REF_PATCH_FILES {
         let patch_path = patches_dir.join("patches").join(p);
         let (ok, out, err) = git_exec(
+            &proxy,
             &svec(&[
                 "-C",
                 &tmp_s,
@@ -3516,6 +3690,18 @@ async fn ensure_tools_ref_tree(
     let tmp = layout.refs_dir.join(format!("tools-{}.tmp", &REF_RECIPE_REV[..8]));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
+    let proxy = crate::common::utils::proxy::proxy_url(ctx).await;
+    if !proxy.is_empty() {
+        tf_log(
+            ctx,
+            model_id,
+            "INFO",
+            &format!(
+                "拉取资产脚本 git 自动走设置页代理: {}",
+                crate::common::utils::proxy::redact_proxy(&proxy)
+            ),
+        );
+    }
     tf_log(
         ctx,
         model_id,
@@ -3533,14 +3719,27 @@ async fn ensure_tools_ref_tree(
     let fail_cleanup = |tmp: &Path| {
         let _ = std::fs::remove_dir_all(tmp);
     };
-    let (ok, out, err) = git_exec(&svec(&["init", "-q", &gitrec_s]), Duration::from_secs(30)).await?;
+    let (ok, out, err) = git_exec(&proxy, &svec(&["init", "-q", &gitrec_s]), Duration::from_secs(30)).await?;
     if !ok {
         fail_cleanup(&tmp);
         bail!("git init 失败: {} {}", out, err);
     }
-    let (ok, out, err) = git_exec(
-        &svec(&["-C", &gitrec_s, "fetch", "-q", "--no-tags", "--depth", "1", REF_RECIPE_REPO, REF_RECIPE_REV]),
-        Duration::from_secs(600),
+    let tools_sources = match git_source_candidates(ctx, model_id, &proxy, REF_RECIPE_REPO, "资产脚本仓库").await {
+        Ok(s) => s,
+        Err(e) => {
+            fail_cleanup(&tmp);
+            return Err(e);
+        }
+    };
+    let (ok, out, err) = git_fetch_repo(
+        ctx,
+        model_id,
+        &proxy,
+        &gitrec_s,
+        &tools_sources,
+        REF_RECIPE_REV,
+        true,
+        "资产脚本仓库",
     )
     .await?;
     if !ok {
@@ -3552,6 +3751,7 @@ async fn ensure_tools_ref_tree(
     }
     let tar_path = tmp.join("tools.tar");
     let (ok, out, err) = git_exec(
+        &proxy,
         &svec(&[
             "-C",
             &gitrec_s,
@@ -5880,6 +6080,18 @@ mod tests {
         assert!(!dir.join("a.bin.aria2").exists());
         assert!(c.notes.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn github_mirror_urls_prefix_order() {
+        let urls = github_mirror_urls("https://github.com/ashhart/TensorFold.git");
+        assert_eq!(
+            urls,
+            vec![
+                "https://ghfast.top/https://github.com/ashhart/TensorFold.git",
+                "https://gh-proxy.com/https://github.com/ashhart/TensorFold.git",
+            ]
+        );
     }
 
     #[test]
