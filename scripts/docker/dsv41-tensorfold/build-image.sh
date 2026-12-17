@@ -83,8 +83,18 @@ if [ ! -d "$UPSTREAM_DIR/.git" ]; then
 fi
 if ! git -C "$UPSTREAM_DIR" rev-parse -q --verify "${UPSTREAM_REF}^{commit}" >/dev/null 2>&1; then
   log "拉取上游 ref: $UPSTREAM_REF"
-  git -C "$UPSTREAM_DIR" fetch -q --depth 1 origin "$UPSTREAM_REF" || die "拉取上游仓库失败（$UPSTREAM_REPO @ $UPSTREAM_REF）；检查网络/代理"
+  # 显式 refspec 把 tag 落到本地 refs/tags/；旧写法只写 FETCH_HEAD，后续 checkout "${UPSTREAM_REF}^{commit}" 会失败
+  if ! git -C "$UPSTREAM_DIR" fetch -q --depth 1 origin "refs/tags/${UPSTREAM_REF}:refs/tags/${UPSTREAM_REF}" 2>/dev/null; then
+    git -C "$UPSTREAM_DIR" fetch -q --depth 1 origin "$UPSTREAM_REF" \
+      || die "拉取上游仓库失败（$UPSTREAM_REPO @ $UPSTREAM_REF）；检查网络/代理"
+    # 非 tag ref（分支 / commit）浅拉取只落 FETCH_HEAD：固定为本地 tag，便于下次复用
+    if ! git -C "$UPSTREAM_DIR" rev-parse -q --verify "${UPSTREAM_REF}^{commit}" >/dev/null 2>&1; then
+      git -C "$UPSTREAM_DIR" update-ref "refs/tags/${UPSTREAM_REF}" FETCH_HEAD
+    fi
+  fi
 fi
+git -C "$UPSTREAM_DIR" rev-parse -q --verify "${UPSTREAM_REF}^{commit}" >/dev/null 2>&1 \
+  || die "无法解析上游 ref: $UPSTREAM_REF（$UPSTREAM_DIR）"
 git -C "$UPSTREAM_DIR" checkout -q --detach "${UPSTREAM_REF}^{commit}" || die "检出上游 $UPSTREAM_REF 失败"
 [ -f "$UPSTREAM_DIR/zig/Dockerfile" ] || die "上游仓库缺少 zig/Dockerfile（$UPSTREAM_DIR）"
 [ -d "$UPSTREAM_DIR/zig/patches-upstream" ] || die "上游仓库缺少 zig/patches-upstream（$UPSTREAM_DIR）"
