@@ -1676,63 +1676,105 @@ async function handleTauriEvent(type, payload) {
 async function init() {
   console.log("[model_list] init() 开始");
   const st = S();
-  if (!st.systemInfo) {
-    try {
-      st.systemInfo = await invoke()("get_system_info");
-      try {
-        const hw = await invoke()("get_hardware_info");
-        if (hw && hw.gpu && hw.gpu.vramMb) {
-          st.systemInfo.total_vram = hw.gpu.vramMb * 1024 * 1024;
-          st.systemInfo.has_gpu = true;
-        }
-        if (hw && hw.ram && hw.ram.sizeMb) {
-          st.systemInfo.total_ram = hw.ram.sizeMb * 1024 * 1024;
-        }
-      } catch (_) {}
-    } catch (e) {
-      console.error("获取系统信息失败:", e);
-    }
+  // 基本容器兜底（全局状态未初始化完时 renderModelTable 会直接读这些字段）
+  st.localModels = st.localModels || [];
+  st.partFiles = st.partFiles || {};
+  st.downloadingModels = st.downloadingModels || {};
+  st.modelList = st.modelList || [];
+  if (!st.tensorfoldStatus) st.tensorfoldStatus = {};
+
+  // 切页回来/已有缓存清单时立即渲染，不等任何 RPC
+  if (st.modelList.length > 0) {
+    renderModelTable();
   }
 
-  try { st.localModels = await invoke()("scan_local_models"); } catch (e) { console.error("扫描本地模型失败:", e); }
+  // 系统信息不参与模型卡片渲染，放后台（全局 index.html init 也会并行拉取）
+  if (!st.systemInfo) {
+    (async function() {
+      try {
+        const si = await invoke()("get_system_info");
+        st.systemInfo = si;
+        try {
+          const hw = await invoke()("get_hardware_info");
+          if (hw && hw.gpu && hw.gpu.vramMb) {
+            st.systemInfo.total_vram = hw.gpu.vramMb * 1024 * 1024;
+            st.systemInfo.has_gpu = true;
+          }
+          if (hw && hw.ram && hw.ram.sizeMb) {
+            st.systemInfo.total_ram = hw.ram.sizeMb * 1024 * 1024;
+          }
+        } catch (_) {}
+      } catch (e) {
+        console.error("获取系统信息失败:", e);
+      }
+    })();
+  }
 
-  try {
-    const parts = await invoke()("scan_part_files");
+  // 互不依赖的接口并发：避免串行等待（尤其 fetch_model_list 走远程 HTTP）
+  const [localR, partsR, dlR, statusR, listR] = await Promise.allSettled([
+    invoke()("scan_local_models"),
+    invoke()("scan_part_files"),
+    invoke()("get_downloading_models"),
+    invoke()("get_model_status"),
+    invoke()("fetch_model_list")
+  ]);
+
+  if (localR.status === "fulfilled") {
+    st.localModels = localR.value;
+  } else {
+    console.error("扫描本地模型失败:", localR.reason);
+  }
+
+  if (partsR.status === "fulfilled") {
     st.partFiles = {};
-    for (const p of parts) st.partFiles[p.model_id] = p.existing_size;
-  } catch (e) { console.error("扫描未完成下载失败:", e); }
+    for (const p of partsR.value) st.partFiles[p.model_id] = p.existing_size;
+  } else {
+    console.error("扫描未完成下载失败:", partsR.reason);
+  }
 
   // 重新从后端同步下载状态（切页回来时恢复正在下载/已完成的进度）
-  st.downloadingModels = {};
-  try { st.downloadingModels = await invoke()("get_downloading_models"); } catch (e) { console.error("获取正在下载的模型失败:", e); }
-
-  try {
-    const status = await invoke()("get_model_status");
-if (status.running) {
-  st.runningModelId = status.model_id;
-  st.runningModelPort = status.port;
-}
-  } catch (e) { console.error("获取模型状态失败:", e); }
-
-  try {
-    const list = await invoke()("fetch_model_list");
-    st.modelList = list;
-  } catch (e) {
-    showToast(_t("获取模型列表失败: ") + e);
+  if (dlR.status === "fulfilled") {
+    st.downloadingModels = dlR.value;
+  } else {
+    st.downloadingModels = {};
+    console.error("获取正在下载的模型失败:", dlR.reason);
   }
 
-  // TensorFold：拿到清单后预取每个条目的准备状态（失败忽略），用于卡片「准备 ✓ / 准备 未就绪」
-  if (!st.tensorfoldStatus) st.tensorfoldStatus = {};
-  const tfModels = (st.modelList || []).filter(function(m) {
-    return String(m.engine || "").toLowerCase() === "tensorfold";
-  });
-  if (tfModels.length) {
-    await Promise.all(tfModels.map(function(m) { return refreshTensorfoldStatus(m.model_id); }));
+  if (statusR.status === "fulfilled") {
+    if (statusR.value && statusR.value.running) {
+      st.runningModelId = statusR.value.model_id;
+      st.runningModelPort = statusR.value.port;
+    }
+  } else {
+    console.error("获取模型状态失败:", statusR.reason);
+  }
+
+  if (listR.status === "fulfilled") {
+    st.modelList = listR.value;
+  } else {
+    // 失败时保留既有 modelList（若有），尤其切页返回已有缓存
+    showToast(_t("获取模型列表失败: ") + listR.reason);
   }
 
   await populateDeviceFilter();
   renderModelTable();
-  console.log("[model_list] init() 完成, 模型数量:", st.modelList.length);
+  console.log("[model_list] init() 首屏渲染完成, 模型数量:", st.modelList.length);
+
+  // TensorFold 状态需要 SSH 探测 worker / 链路，耗时数秒：首屏卡片渲染后再后台刷新，不阻塞列表
+  const tfModels = st.modelList.filter(function(m) {
+    return String(m.engine || "").toLowerCase() === "tensorfold";
+  });
+  if (tfModels.length) {
+    Promise.all(tfModels.map(function(m) { return refreshTensorfoldStatus(m.model_id); }))
+      .then(function() {
+        renderModelTable();
+        if (tfModalModelId) renderTensorfoldModal();
+        console.log("[model_list] TensorFold 状态后台刷新完成");
+      })
+      .catch(function(e) {
+        console.warn("[model_list] TensorFold 状态后台刷新失败:", e);
+      });
+  }
 }
 
 /* setupListeners removed — events handled globally in index.html */
