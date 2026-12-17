@@ -325,6 +325,15 @@ pub async fn download_model(
             bail!("该模型正在下载中，请勿重复点击");
         }
     }
+    if app
+        .st()
+        .tensorfold_busy
+        .lock()
+        .map(|g| g.is_some())
+        .unwrap_or(false)
+    {
+        bail!("双机准备进行中，请稍候");
+    }
 
     // 镜像与权重不允许同时下载：该模型正在拉镜时拒绝启动权重下载
     {
@@ -625,7 +634,7 @@ async fn hfd_download_repos(
                 if includes.is_empty() { "，整仓" } else { "" }
             ),
         );
-        match hfd_download_one(app, model_id, repo, includes, &script, &model_dir, &endpoint, &proxy, &cancel_flag).await? {
+        match hfd_download_one(app, model_id, repo, includes, &script, &model_dir, &endpoint, &proxy, &cancel_flag, None).await? {
             HfdOutcome::Cancelled => return Ok(()),
             HfdOutcome::Exited(st) => {
                 if !st.success() {
@@ -641,6 +650,59 @@ async fn hfd_download_repos(
 
     finish_model_download(app, model_id, &model_dir, vllm_image).await;
     Ok(())
+}
+
+/// TensorFold 准备流水线复用：hfd.sh 下载指定仓库/修订版到任意目录（hf-mirror/代理/续传/进度）。
+/// 不写 `.done`、不拉取镜像、不发 download-complete（调用方自行校验文件与发事件）。
+pub(crate) async fn hfd_fetch_repo_to(
+    app: &Arc<Ctx>,
+    model_id: &str,
+    repo: &str,
+    revision: Option<&str>,
+    includes: &[String],
+    dest_dir: &std::path::Path,
+) -> Result<(), AppError> {
+    let script = ensure_hfd_script(app, model_id).await?;
+    ensure_aria2c(app, model_id).await?;
+    std::fs::create_dir_all(dest_dir)
+        .map_err(|e| AppError::msg(format!("创建目录失败 {}: {}", dest_dir.display(), e)))?;
+    let proxy = crate::common::utils::proxy::proxy_url(app).await;
+    let endpoint = if proxy.is_empty() {
+        "https://hf-mirror.com".to_string()
+    } else {
+        String::new()
+    };
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    crate::common::utils::logger::write_log(
+        "INFO",
+        "DOWNLOAD",
+        &format!(
+            "[{}] hfd 下载 {} @ {}（{} 个文件）→ {}",
+            model_id,
+            repo,
+            revision.unwrap_or("main"),
+            includes.len(),
+            dest_dir.display()
+        ),
+    );
+    match hfd_download_one(
+        app, model_id, repo, includes, &script, dest_dir, &endpoint, &proxy, &cancel, revision,
+    )
+    .await?
+    {
+        HfdOutcome::Cancelled => bail!("hfd 下载被取消"),
+        HfdOutcome::Exited(st) => {
+            if st.success() {
+                Ok(())
+            } else {
+                Err(AppError::msg(format!(
+                    "hfd.sh 下载失败（仓库 {}，退出码 {:?}），详见模型日志",
+                    repo,
+                    st.code()
+                )))
+            }
+        }
+    }
 }
 
 /// 单个仓库的 hfd 执行结果
@@ -664,6 +726,7 @@ async fn hfd_download_one(
     endpoint: &str,
     proxy: &str,
     cancel_flag: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    revision: Option<&str>,
 ) -> Result<HfdOutcome, AppError> {
     use tokio::io::AsyncBufReadExt;
 
@@ -685,7 +748,11 @@ async fn hfd_download_one(
         });
 
     let mut cmd = tokio::process::Command::new("bash");
-    cmd.arg(script).arg(repo).arg("--local-dir").arg(model_dir);
+    cmd.arg(script).arg(repo);
+    if let Some(rev) = revision.filter(|r| !r.trim().is_empty()) {
+        cmd.arg("--revision").arg(rev.trim());
+    }
+    cmd.arg("--local-dir").arg(model_dir);
     if !includes.is_empty() {
         cmd.arg("--include");
         for pat in includes {
@@ -3093,6 +3160,7 @@ async fn stop_remote_containers(
         let model_id = container_base
             .strip_prefix("adm-sglang-")
             .or_else(|| container_base.strip_prefix("adm-vllm-"))
+            .or_else(|| container_base.strip_prefix("adm-tensorfold-"))
             .unwrap_or(container_base);
         let container = multi_container_name(container_base, i);
         let script = crate::common::ssh::stop_container_script(&container);
@@ -5170,6 +5238,14 @@ async fn start_model_inner(
             bail!("模型 {} 正在下载或拉取镜像，请稍候再试（完成后按钮自动可点）", model_id);
         }
     }
+    if state
+        .tensorfold_busy
+        .lock()
+        .map(|g| g.is_some())
+        .unwrap_or(false)
+    {
+        bail!("双机准备进行中，请稍候");
+    }
 
     let data_dir = config::data_dir()?;
     let models_dir = data_dir.join("models");
@@ -5190,6 +5266,27 @@ async fn start_model_inner(
             .or_else(|| vllm_image.as_deref().map(str::trim).filter(|s| !s.is_empty()))
             .map(|s| s.to_string());
         return start_comfyui_docker(app, state, model_id, &models_dir, params, device, effective_image, engine_command, vllm_flags, vllm_env, extra_mounts, engine_ready_probe, engine_ready_path).await;
+    }
+
+    // ===== TensorFold 双机引擎（engine=tensorfold）：两 rank + 视觉 sidecar =====
+    let is_tensorfold = engine
+        .as_deref()
+        .map(|s| s.trim().eq_ignore_ascii_case("tensorfold"))
+        .unwrap_or(false);
+    if is_tensorfold {
+        let effective_image = engine_image
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| vllm_image.as_deref().map(str::trim).filter(|s| !s.is_empty()));
+        return crate::pages::tensorfold::start_tensorfold_dual_node(
+            app,
+            state,
+            model_id,
+            vllm_env.as_deref(),
+            effective_image,
+        )
+        .await;
     }
 
     // ===== 新格式（safetensors 目录模型）：引擎分发（vLLM / SGLang）=====
@@ -5240,7 +5337,9 @@ pub async fn stop_model(app: Arc<Ctx>, state: Arc<Ctx>) -> Result<(), AppError> 
     let stop_guard = crate::app_state::StopGuard::new(state.st(), model_id.clone());
     // vLLM Docker 模式：先优雅停止容器，再兜底杀进程
     let container = state.running_container.lock().map_err(|e| e.to_string())?.clone();
+    let mut is_tensorfold_container = false;
     if let Some(container_name) = container {
+        is_tensorfold_container = container_name.starts_with("adm-tensorfold-");
         // 多机模式（容器名 adm-vllm-<model>-rank-0）：先 SSH 停止所有远端节点容器
         if container_name.ends_with("-rank-0") {
             if !model_id.is_empty() {
@@ -5250,9 +5349,12 @@ pub async fn stop_model(app: Arc<Ctx>, state: Arc<Ctx>) -> Result<(), AppError> 
                 } else {
                     Some(mn.ssh_key_path.trim().to_string())
                 };
-                // 远端容器名与运行中容器同源（兼容 vLLM / SGLang 两种前缀）
+                // 远端容器名与运行中容器同源（兼容 vLLM / SGLang / TensorFold 前缀）
                 let base = container_name.strip_suffix("-rank-0").unwrap_or(&container_name);
                 stop_remote_containers(&app, &mn, key.as_deref(), base, 1).await;
+                if is_tensorfold_container {
+                    crate::pages::tensorfold::cleanup_tensorfold_sidecars(&app, &mn, key.as_deref()).await;
+                }
             }
         }
         // docker stop/rm 放进 spawn_blocking 并整体限时：docker CLI 卡死（守护进程无响应等）
@@ -5317,6 +5419,11 @@ pub async fn stop_model(app: Arc<Ctx>, state: Arc<Ctx>) -> Result<(), AppError> 
 
     // 正常停止完成：保留预期停止标记，交给退出监控线程消费（take_stop_expected）
     stop_guard.disarm();
+
+    if is_tensorfold_container {
+        let _ = state.take_stop_expected(&model_id);
+        let _ = app.emit("model-stopped", serde_json::json!({ "model_id": model_id }));
+    }
 
     Ok(())
 }

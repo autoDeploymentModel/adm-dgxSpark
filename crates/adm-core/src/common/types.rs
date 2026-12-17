@@ -156,6 +156,15 @@ pub struct MultiNodeArgs {
     /// 额外容器环境变量（每行 KEY=VALUE，注入 docker run -e KEY=VALUE；如 NCCL_DEBUG=TRACE / NCCL_SOCKET_NTHREADS=1）
     #[serde(default)]
     pub extra_env: String,
+    /// 是否启用双轨 RoCEv2（PCIe twin 双网口）：旧配置缺字段等价默认开启
+    #[serde(default = "default_true")]
+    pub dual_rail: bool,
+    /// 第二轨 A（本机）IPv4（/24，不带掩码）
+    #[serde(default = "default_rail2_ip_a")]
+    pub rail2_ip_a: String,
+    /// 第二轨 B（对端）IPv4（/24，不带掩码）
+    #[serde(default = "default_rail2_ip_b")]
+    pub rail2_ip_b: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -175,6 +184,18 @@ pub struct NodeInfo {
 
 fn default_dist_init_port() -> u16 {
     9090
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_rail2_ip_a() -> String {
+    "192.168.178.11".to_string()
+}
+
+fn default_rail2_ip_b() -> String {
+    "192.168.178.12".to_string()
 }
 
 /// `dist_init_port` 反序列化：0 视为「未设置」→ 默认值（字段缺失走 `default_dist_init_port`）
@@ -197,6 +218,9 @@ impl Default for MultiNodeArgs {
             iface: String::new(),
             ssh_key_path: String::new(),
             extra_env: String::new(),
+            dual_rail: true,
+            rail2_ip_a: default_rail2_ip_a(),
+            rail2_ip_b: default_rail2_ip_b(),
         }
     }
 }
@@ -267,5 +291,27 @@ mod tests {
         assert_eq!(custom.dist_init_port, 12345);
 
         assert_eq!(MultiNodeArgs::default().dist_init_port, 9090);
+    }
+
+    /// 双轨字段：旧配置缺字段反序列化等价默认（开启双轨 + 默认第二轨 IP）
+    #[test]
+    fn multi_node_dual_rail_defaults_backward_compatible() {
+        let old: MultiNodeArgs = serde_json::from_str("{}").unwrap();
+        assert!(old.dual_rail);
+        assert_eq!(old.rail2_ip_a, "192.168.178.11");
+        assert_eq!(old.rail2_ip_b, "192.168.178.12");
+
+        let custom: MultiNodeArgs = serde_json::from_str(
+            r#"{"dual_rail":false,"rail2_ip_a":"10.0.0.1","rail2_ip_b":"10.0.0.2"}"#,
+        )
+        .unwrap();
+        assert!(!custom.dual_rail);
+        assert_eq!(custom.rail2_ip_a, "10.0.0.1");
+        assert_eq!(custom.rail2_ip_b, "10.0.0.2");
+
+        let d = MultiNodeArgs::default();
+        assert!(d.dual_rail);
+        assert_eq!(d.rail2_ip_a, "192.168.178.11");
+        assert_eq!(d.rail2_ip_b, "192.168.178.12");
     }
 }

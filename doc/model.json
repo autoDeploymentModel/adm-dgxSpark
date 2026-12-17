@@ -1,63 +1,5 @@
 [
     {
-        "model_id": "DeepSeek-V4-Flash-0731",
-        "model_download_files": [
-            "MJPansa/DeepSeek-V4-Flash-0731-NVFP4"
-        ],
-        "model_support_devices": [
-            "dgx-spark-128G"
-        ],
-        "engine": "vllm",
-        "vllm_image": "crpi-2210nfcb9oezh8zh.cn-shenzhen.personal.cr.aliyuncs.com/adm1/spark-vllm:20260908",
-        "vllm_flags": [
-            "--trust-remote-code",
-            "--kv-cache-dtype fp8",
-            "--block-size 256",
-            "--tokenizer-mode deepseek_v4",
-            "--tool-call-parser deepseek_v4",
-            "--enable-auto-tool-choice",
-            "--reasoning-parser deepseek_v4",
-            "--load-format fastsafetensors",
-            "--max-num-seqs 8",
-            "--max-num-batched-tokens 8192",
-            "--gpu-memory-utilization 0.86",
-            "--enable-prefix-caching",
-            "--moe-backend b12x",
-            "--linear-backend b12x",
-            "--attention-backend B12X",
-            "--max-cudagraph-capture-size 48",
-            "--speculative-config {\"method\":\"dspark\",\"num_speculative_tokens\":5,\"draft_sample_method\":\"probabilistic\",\"attention_backend\":\"B12X\"}",
-            "--hf-overrides {\"dspark_noise_token_id\":128799}",
-            "--default-chat-template-kwargs.thinking true",
-            "--default-chat-template-kwargs.reasoning_effort high",
-            "--reasoning-config {\"reasoning_parser\":\"deepseek_v4\",\"reasoning_start_str\":\"\",\"reasoning_end_str\":\"\"}",
-            "--compilation-config {\"cudagraph_mode\":\"FULL_AND_PIECEWISE\",\"custom_ops\":[\"all\"]}"
-        ],
-        "vllm_env": [
-            "CUTE_DSL_ARCH=sm_121a",
-            "VLLM_USE_AOT_COMPILE=1",
-            "VLLM_USE_BREAKABLE_CUDAGRAPH=0",
-            "VLLM_USE_MEGA_AOT_ARTIFACT=-1",
-            "VLLM_MEMORY_PROFILE_INCLUDE_ATTN=1",
-            "VLLM_USE_FLASHINFER_SAMPLER=1",
-            "VLLM_USE_B12X_WO_PROJECTION=1",
-            "VLLM_USE_B12X_MHC=1",
-            "VLLM_USE_B12X_FP8_GEMM=1",
-            "VLLM_USE_B12X_MOE=1",
-            "VLLM_USE_B12X_SPARSE_INDEXER=1",
-            "VLLM_USE_V2_MODEL_RUNNER=1",
-            "VLLM_MOE_SKIP_PADDING=0",
-            "B12X_MLA_SM120_UNIFIED=1",
-            "B12X_MOE_FORCE_A8=1"
-        ],
-        "model_size": "167 GB",
-        "model_type": "纯文本",
-        "model_description": "DeepSeek-V4-Flash-0731 NVFP4量化 + DSpark投机解码，支持对话/推理/工具调用",
-        "support_tools": true,
-        "support_reasoning": true,
-        "support_images": false
-    },
-    {
         "model_id": "DeepSeek-V4-Flash-0731-CRACK",
         "model_download_files": [
             "dealignai/DeepSeek-V4-Flash-0731-CRACK-NVFP4"
@@ -347,5 +289,42 @@
         "support_reasoning": false,
         "support_images": true,
         "support_video": true
+    },
+    {
+        "model_id": "DeepSeek-V4.1-Flash-1214",
+        "model_download_files": [
+            "Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw"
+        ],
+        "model_support_devices": [
+            "dgx-spark-128G"
+        ],
+        "engine": "tensorfold",
+        "engine_image": "tensorfold-dsv41:dsv41-mul1-tp2-c2340e605303",
+        "engine_ready_probe": true,
+        "engine_ready_path": "/v1/models",
+        "exclusive_group": "dsv41",
+        "vllm_env": [
+            "CONTEXT=1048576",
+            "POOL_TOKENS=1572864",
+            "PARALLEL=4",
+            "MAX_TOKENS=32768",
+            "THINKING=1",
+            "REASONING_EFFORT=high",
+            "DRAFTS=1",
+            "KV_SPLIT=0",
+            "EXPERT_TOPP=0.85",
+            "VISION=1",
+            "VISION_ON_WORKER=0",
+            "VISION_MAX_IMAGES=50",
+            "VISION_MAX_ROWS=40000",
+            "PORT=8888"
+        ],
+        "model_size": "≈198 GB 权重 + ≈189 GB Engram",
+        "model_type": "文本/多模态（图像·视频输入）",
+        "model_description": "DeepSeek-V4.1-Flash-1214 EXL3 mul1 2.92bpw · TensorFold 双机 TP=2 · 1M 上下文 / 4 并发",
+        "support_tools": true,
+        "support_reasoning": true,
+        "support_images": true,
+        "support_video": false
     }
 ]

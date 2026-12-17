@@ -29,10 +29,12 @@ dependencies = [
  "chrono",
  "dirs",
  "futures-util",
+ "rand 0.8.8",
  "reqwest",
  "russh",
  "serde",
  "serde_json",
+ "sha2",
  "sysinfo",
  "tokio",
 ]

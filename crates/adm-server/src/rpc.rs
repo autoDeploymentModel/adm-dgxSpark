@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use adm_core::common::types::{LaunchParams, Settings};
-use adm_core::pages::{comfyui, dgx_deploy, hardware, index, model_list, settings};
+use adm_core::pages::{comfyui, dgx_deploy, hardware, index, model_list, settings, tensorfold};
 use adm_core::AppError;
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, Path, State};
@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 
 use crate::{test_ui, AppSrv};
 
-/// 全部 38 个命令（用于区分「未知命令 404」与迁移期占位）
+/// 全部 40 个命令（用于区分「未知命令 404」与迁移期占位）
 const KNOWN: &[&str] = &[
     "get_system_info",
     "get_hardware_info",
@@ -59,6 +59,8 @@ const KNOWN: &[&str] = &[
     "pull_comfyui_image",
     "start_test_ui",
     "stop_test_ui",
+    "tensorfold_setup_status",
+    "tensorfold_prepare",
 ];
 
 // ===== 参数结构体 =====
@@ -213,6 +215,7 @@ const LOGGED_ACTIONS: &[&str] = &[
     "pull_comfyui_image",
     "start_test_ui",
     "stop_test_ui",
+    "tensorfold_prepare",
 ];
 
 fn should_log_rpc(cmd: &str, status: u16) -> bool {
@@ -436,6 +439,16 @@ async fn route(srv: Arc<AppSrv>, cmd: String, body: Bytes) -> Response {
         },
         "pull_comfyui_image" => match parse::<ComfyPullArgs>(&body) {
             Ok(a) => to_value(comfyui::pull_comfyui_image(ctx.clone(), a.model_id, a.image).await),
+            Err(resp) => return resp,
+        },
+
+        // ── tensorfold ──
+        "tensorfold_setup_status" => match parse::<ModelIdArgs>(&body) {
+            Ok(a) => to_value(tensorfold::tensorfold_setup_status(ctx.clone(), a.model_id).await),
+            Err(resp) => return resp,
+        },
+        "tensorfold_prepare" => match parse::<ModelIdArgs>(&body) {
+            Ok(a) => to_value(tensorfold::tensorfold_prepare(ctx.clone(), a.model_id).await),
             Err(resp) => return resp,
         },
 

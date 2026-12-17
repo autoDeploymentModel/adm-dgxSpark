@@ -41,7 +41,7 @@ pub fn cleanup_processes(ctx: &Ctx) {
                     } else {
                         Some(mn.ssh_key_path.trim().to_string())
                     };
-                    // 远端容器名与运行中容器同源（<base>-rank-<i>，兼容 vLLM / SGLang 两种前缀）
+                    // 远端容器名与运行中容器同源（<base>-rank-<i>，兼容 vLLM / SGLang / TensorFold 前缀）
                     let base = container.strip_suffix("-rank-0").unwrap_or(&container);
                     for (i, node) in mn.nodes.iter().enumerate().skip(1) {
                         if node.is_self {
@@ -58,6 +58,27 @@ pub fn cleanup_processes(ctx: &Ctx) {
                             std::time::Duration::from_secs(3),
                         );
                     }
+                    // TensorFold：顺带删除 vision sidecar（本地由下方 docker rm 处理，远端在此清理）
+                    if base.starts_with("adm-tensorfold-") {
+                        let vision = format!("{}-vision", base);
+                        for node in mn.nodes.iter().skip(1) {
+                            if node.is_self {
+                                continue;
+                            }
+                            let script = format!(
+                                "docker rm -f {} >/dev/null 2>&1 || true",
+                                crate::common::ssh::sh_quote(&vision)
+                            );
+                            let _ = crate::common::ssh::ssh_run_blocking(
+                                &node.ip,
+                                &node.ssh_user,
+                                node.ssh_port,
+                                key.as_deref(),
+                                &script,
+                                std::time::Duration::from_secs(3),
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -67,6 +88,16 @@ pub fn cleanup_processes(ctx: &Ctx) {
         let _ = crate::common::utils::platform::docker_cmd()
             .args(["rm", "-f", &container])
             .output();
+        let base = container.strip_suffix("-rank-0").unwrap_or(&container);
+        if base.starts_with("adm-tensorfold-") {
+            let vision = format!("{}-vision", base);
+            let _ = crate::common::utils::platform::docker_cmd()
+                .args(["stop", "-t", "3", &vision])
+                .output();
+            let _ = crate::common::utils::platform::docker_cmd()
+                .args(["rm", "-f", &vision])
+                .output();
+        }
     }
 
     // 兜底：按进程名清理任何残留的 llama-server 子进程

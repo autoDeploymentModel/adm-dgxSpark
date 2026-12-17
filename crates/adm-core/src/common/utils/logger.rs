@@ -276,7 +276,7 @@ pub fn model_log(
 
 pub fn classify_tag(tag: &str) -> (&'static str, &'static str) {
     match tag.trim().to_ascii_uppercase().as_str() {
-        "VLLM" | "SGLANG" | "COMFYUI" => (source::DOCKER, category::MODEL_RUNTIME),
+        "VLLM" | "SGLANG" | "COMFYUI" | "TENSORFOLD" => (source::DOCKER, category::MODEL_RUNTIME),
         "DOCKER" => (source::DOCKER, category::DOCKER),
         "MODEL" => (source::CORE, category::MODEL),
         "DOWNLOAD" => (source::CORE, category::DOWNLOAD),
@@ -562,6 +562,7 @@ mod tests {
     fn tag_classification_is_stable() {
         assert_eq!(classify_tag("vLLM"), (source::DOCKER, category::MODEL_RUNTIME));
         assert_eq!(classify_tag("SGLang"), (source::DOCKER, category::MODEL_RUNTIME));
+        assert_eq!(classify_tag("TensorFold"), (source::DOCKER, category::MODEL_RUNTIME));
         assert_eq!(classify_tag("DOCKER"), (source::DOCKER, category::DOCKER));
         assert_eq!(classify_tag("MODEL"), (source::CORE, category::MODEL));
         assert_eq!(classify_tag("RPC"), (source::WEB, category::RPC));
@@ -584,13 +585,20 @@ mod tests {
 
             let raw = read_log_raw(&date).unwrap();
             let lines: Vec<Value> = raw.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-            assert_eq!(lines.len(), 2);
-            assert_eq!(lines[0]["source"], "web");
-            assert_eq!(lines[0]["category"], "web.rpc");
-            assert_eq!(lines[0]["extra"]["cmd"], "start_model");
-            assert_eq!(lines[1]["source"], "docker");
-            assert_eq!(lines[1]["category"], "model.runtime");
-            assert_eq!(lines[1]["message"], "server is loading weights");
+            // 并行测试可能同时向同一 ADM_DATA_DIR 写日志：按消息定位本测试的两条记录
+            let mine: Vec<&Value> = lines
+                .iter()
+                .filter(|l| {
+                    l["tag"] == "RPC" || l["message"] == "server is loading weights"
+                })
+                .collect();
+            assert_eq!(mine.len(), 2);
+            assert_eq!(mine[0]["source"], "web");
+            assert_eq!(mine[0]["category"], "web.rpc");
+            assert_eq!(mine[0]["extra"]["cmd"], "start_model");
+            assert_eq!(mine[1]["source"], "docker");
+            assert_eq!(mine[1]["category"], "model.runtime");
+            assert_eq!(mine[1]["message"], "server is loading weights");
 
             let text = read_log(&date).unwrap();
             assert!(text.contains("[INFO] [RPC] web rpc start_model -> HTTP 200"));
@@ -641,10 +649,14 @@ mod tests {
 
             let raw = read_log_raw(&date).unwrap();
             let lines: Vec<Value> = raw.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-            assert_eq!(lines[0]["source"], "docker");
-            assert_eq!(lines[0]["category"], "model.runtime");
-            assert_eq!(lines[0]["model_id"], "minimax-h3");
-            assert_eq!(lines[0]["stream"], "stdout");
+            let rec = lines
+                .iter()
+                .find(|l| l["message"] == "Uvicorn running")
+                .expect("未找到 model_log 记录");
+            assert_eq!(rec["source"], "docker");
+            assert_eq!(rec["category"], "model.runtime");
+            assert_eq!(rec["model_id"], "minimax-h3");
+            assert_eq!(rec["stream"], "stdout");
         });
     }
 

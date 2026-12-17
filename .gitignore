@@ -44,3 +44,4 @@ mem-log
 # build output
 target/
 dist/
+tutorial/

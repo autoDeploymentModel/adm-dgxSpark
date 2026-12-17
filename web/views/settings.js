@@ -386,6 +386,7 @@ const template = `
           <div class="param-group-title" style="font-size:14px;">${_t("DGX-Spark 双机直连 · 一键从零部署")} <span style="font-weight:400;text-transform:none;letter-spacing:0;color:var(--c-text-3);">(${_t("A 为控制机，B 为对等节点")})</span></div>
           <div class="param-desc" style="line-height:1.9;margin-bottom:14px;font-size:12px;color:var(--c-text-3);">
             <span style="color:#f44336;font-weight:600;">${_t("⚠ 准备提示")}</span>：${_t("直连线型号：200G QSFP56 DAC 直连铜缆（DGX-Spark 网口是 QSFP56（200G），不是 QSFP112（400G），不要买错，买 1 条就够——插 2 条受内存带宽限制提升不大，反而增加配置复杂度）。插好直连线后 A、B 必须插同一方向的口（如都插左边），插口方向不一致会自动检测到并报错。")}
+            ${_t("启用双轨时同时配置 PCIe twin 两个网口（`192.168.177.x` + 第二轨 IP）；关闭时仅配主轨（旧行为）")}
           </div>
           <div class="param-row">
             <div class="param-label">${_t("A 控制机（本机）")}<div class="param-key">sudo 密码</div></div>
@@ -418,6 +419,25 @@ const template = `
               <div class="checkbox-wrap"><input type="checkbox" id="multi_enabled" style="width:16px;height:16px;cursor:pointer;accent-color:var(--c-accent);"></div>
               <div class="param-desc">${_t("开启后启动模型走多节点集群（2+ 台 DGX Spark 组成 TP=N 推理集群）；关闭 = 单机模式不变")}</div>
             </div>
+          </div>
+        </div>
+
+        <div class="param-group">
+          <div class="param-group-title">${_t("双轨 RoCEv2（PCIe twin 双网口）")}</div>
+          <div class="param-row">
+            <div class="param-label">${_t("启用双轨 RoCEv2")}<div class="param-key">multiNodeArgs.dual_rail</div></div>
+            <div class="param-input">
+              <div class="checkbox-wrap"><input type="checkbox" id="multi_dual_rail" checked style="width:16px;height:16px;cursor:pointer;accent-color:var(--c-accent);"></div>
+              <div class="param-desc">${_t("开启后一键部署同时配置两个 PCIe twin 网口（主轨 `192.168.177.11/12`，第二轨为下方 IP）；TensorFold 双轨 200Gb/s，第二轨不可达自动降级单轨（约 112Gb/s、all-gather 约慢 1.8×）并告警；已部署单轨机器勾选保存后重新点『开始一键部署』即可补配（幂等）")}</div>
+            </div>
+          </div>
+          <div class="param-row">
+            <div class="param-label">${_t("第二轨 A（本机）IP")}<div class="param-key">multiNodeArgs.rail2_ip_a</div></div>
+            <div class="param-input"><input type="text" id="multi_rail2_a" value="192.168.178.11" style="max-width:200px;"><div class="param-desc">${_t("第二轨 /24 地址（不带掩码），须与对端同网段，且不得落在主轨 192.168.177.0/24")}</div></div>
+          </div>
+          <div class="param-row">
+            <div class="param-label">${_t("第二轨 B（对端）IP")}<div class="param-key">multiNodeArgs.rail2_ip_b</div></div>
+            <div class="param-input"><input type="text" id="multi_rail2_b" value="192.168.178.12" style="max-width:200px;"><div class="param-desc">${_t("第二轨 /24 地址（不带掩码），须与对端同网段，且不得落在主轨 192.168.177.0/24")}</div></div>
           </div>
         </div>
 
@@ -841,6 +861,9 @@ function getMultiNodeArgsFromForm() {
     iface: "",
     ssh_key_path: "",
     extra_env: s("multi_extra_env"),
+    dual_rail: b("multi_dual_rail"),
+    rail2_ip_a: s("multi_rail2_a"),
+    rail2_ip_b: s("multi_rail2_b"),
   };
 }
 
@@ -1027,7 +1050,20 @@ async function fillMultiNodeArgsForm(m) {
   setB("multi_enabled", v.enabled);
   set("multi_dist_port", v.dist_init_port || 9090);
   set("multi_extra_env", v.extra_env || "");
+  setB("multi_dual_rail", v.dual_rail !== false);
+  set("multi_rail2_a", v.rail2_ip_a || "192.168.178.11");
+  set("multi_rail2_b", v.rail2_ip_b || "192.168.178.12");
+  syncDualRailInputs();
   renderMultiNodeTable();
+}
+
+function syncDualRailInputs() {
+  const cb = document.getElementById("multi_dual_rail");
+  const disabled = !(cb && cb.checked);
+  ["multi_rail2_a", "multi_rail2_b"].forEach(function (id) {
+    const el = document.getElementById(id);
+    if (el) el.disabled = disabled;
+  });
 }
 
 function getVllmArgsFromForm() {
@@ -1094,10 +1130,14 @@ function autoSave() { saveParams(); }
 
 function setupAutoSave() {
   ["ctx_size", "port", "vllm_shm", "sg_extra_args", "sg_extra_env",
-   "multi_enabled", "multi_dist_port", "multi_extra_env", "proxy_url"].forEach(function (id) {
+   "multi_enabled", "multi_dist_port", "multi_extra_env", "multi_dual_rail", "multi_rail2_a", "multi_rail2_b", "proxy_url"].forEach(function (id) {
     var el = document.getElementById(id);
     if (el) el.addEventListener("change", autoSave);
   });
+  var dualRailCb = document.getElementById("multi_dual_rail");
+  if (dualRailCb) {
+    dualRailCb.addEventListener("change", syncDualRailInputs);
+  }
 }
 
 async function loadVersionInfo() {

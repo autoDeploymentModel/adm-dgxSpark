@@ -25,9 +25,14 @@ use crate::common::utils::docker_perm as dp;
 use std::time::Duration;
 
 const EVENT: &str = "dgx-zero-deploy";
+/// 主轨固定 IP（A=本机 / B=对端），24 位掩码
 const IP_A: &str = "192.168.177.11";
 const IP_B: &str = "192.168.177.12";
 const NETPLAN_FILE: &str = "/etc/netplan/40-cx7.yaml";
+/// 写前备份（`.adm-bak` 后缀不被 netplan 读取；失败回滚时恢复）
+const NETPLAN_BAK: &str = "/etc/netplan/40-cx7.yaml.adm-bak";
+const DEFAULT_RAIL2_IP_A: &str = "192.168.178.11";
+const DEFAULT_RAIL2_IP_B: &str = "192.168.178.12";
 
 /// 部署上下文：A = 本机（控制机），B = 远端（对等节点，用表单地址直连）
 struct Ctx {
@@ -38,14 +43,80 @@ struct Ctx {
     b_pass: String,
     a_user: String,
     a_pass: String,
-    /// Step2 产物：A/B 各自 Up 光口网卡名（netplan 用）
-    iface_a: String,
-    iface_b: String,
+    /// 双轨 RoCEv2 配置（来自 Settings.multi_node_args，入口处校验后填入）
+    dual_rail: bool,
+    rail2_ip_a: String,
+    rail2_ip_b: String,
+    /// Step2 产物：A/B 各自要配置的 (iface, addr_without_prefix) 有序列表，主轨在前
+    links_a: Vec<(String, String)>,
+    links_b: Vec<(String, String)>,
     /// 本部署是否真的应用过 netplan（false = 用户原有已配置/未应用，回滚时不动）
     applied_a: std::sync::atomic::AtomicBool,
     applied_b: std::sync::atomic::AtomicBool,
     /// Step6：本次是否真的改了账号组（只有真改了才提示「注销重登」，否则不再打扰用户）
     logout_hint: std::sync::atomic::AtomicBool,
+}
+
+/// 校验第二轨 IP 配置（dgx_deploy_run 入口、步骤 1 前调用；可独立单测）：
+/// `dual_rail=true` 时两 IP 必填、合法 IPv4（不带掩码）、互不相同、不与主轨 IP_A/IP_B 相同、
+/// 前三段相同（同 /24）、且不在主轨网段 192.168.177.0/24；`dual_rail=false` 时不校验。
+fn validate_rail2_ip(dual_rail: bool, a: &str, b: &str) -> Result<(), AppError> {
+    if !dual_rail {
+        return Ok(());
+    }
+    let a = a.trim();
+    let b = b.trim();
+    let parse = |name: &str, raw: &str| -> Result<std::net::Ipv4Addr, AppError> {
+        if raw.is_empty() {
+            return Err(AppError::msg(format!(
+                "第二轨 {} 不能为空（dual_rail=true 时必须配置第二轨 IP）",
+                name
+            )));
+        }
+        raw.parse::<std::net::Ipv4Addr>().map_err(|_| {
+            AppError::msg(format!(
+                "第二轨 {}「{}」不是合法的 IPv4 地址（须为点分十进制且不带掩码，如 {}）",
+                name, raw, DEFAULT_RAIL2_IP_A
+            ))
+        })
+    };
+    let ipa = parse("rail2_ip_a", a)?;
+    let ipb = parse("rail2_ip_b", b)?;
+    if ipa == ipb {
+        return Err(AppError::msg(format!(
+            "第二轨 rail2_ip_a 与 rail2_ip_b 不能相同（同为 {}）",
+            a
+        )));
+    }
+    let main_a: std::net::Ipv4Addr = IP_A.parse().unwrap();
+    let main_b: std::net::Ipv4Addr = IP_B.parse().unwrap();
+    if ipa == main_a || ipa == main_b {
+        return Err(AppError::msg(format!(
+            "第二轨 rail2_ip_a「{}」不能与主轨 IP（{}/{}）相同",
+            a, IP_A, IP_B
+        )));
+    }
+    if ipb == main_a || ipb == main_b {
+        return Err(AppError::msg(format!(
+            "第二轨 rail2_ip_b「{}」不能与主轨 IP（{}/{}）相同",
+            b, IP_A, IP_B
+        )));
+    }
+    let (ao, bo) = (ipa.octets(), ipb.octets());
+    if ao[..3] != bo[..3] {
+        return Err(AppError::msg(format!(
+            "第二轨 rail2_ip_a（{}）与 rail2_ip_b（{}）必须在同一 /24 网段",
+            a, b
+        )));
+    }
+    let in_main_net = |o: [u8; 4]| o[0] == 192 && o[1] == 168 && o[2] == 177;
+    if in_main_net(ao) || in_main_net(bo) {
+        return Err(AppError::msg(format!(
+            "第二轨 IP 不得落在主轨网段 192.168.177.0/24（rail2_ip_a={} rail2_ip_b={}）",
+            a, b
+        )));
+    }
+    Ok(())
 }
 
 impl Ctx {
@@ -186,6 +257,20 @@ pub async fn dgx_deploy_run(
         return Err(AppError::msg("该功能需在 DGX Spark（A 机，Linux）上运行".to_string()));
     }
     validate_input(&b_addr, &b_user, &a_user, &a_pass, &b_pass, b_port)?;
+    // 双轨配置来自已保存的 Settings.multi_node_args（设置页表单已接入自动保存，不新增 RPC 参数）
+    let settings = crate::pages::settings::load_settings(app.clone()).await?;
+    let mn = &settings.multi_node_args;
+    validate_rail2_ip(mn.dual_rail, &mn.rail2_ip_a, &mn.rail2_ip_b)?;
+    let rail2_ip_a = if mn.rail2_ip_a.trim().is_empty() {
+        DEFAULT_RAIL2_IP_A.to_string()
+    } else {
+        mn.rail2_ip_a.trim().to_string()
+    };
+    let rail2_ip_b = if mn.rail2_ip_b.trim().is_empty() {
+        DEFAULT_RAIL2_IP_B.to_string()
+    } else {
+        mn.rail2_ip_b.trim().to_string()
+    };
 
     let mut c = Ctx {
         app,
@@ -195,8 +280,11 @@ pub async fn dgx_deploy_run(
         b_pass,
         a_user: a_user.trim().to_string(),
         a_pass,
-        iface_a: String::new(),
-        iface_b: String::new(),
+        dual_rail: mn.dual_rail,
+        rail2_ip_a,
+        rail2_ip_b,
+        links_a: Vec::new(),
+        links_b: Vec::new(),
         applied_a: std::sync::atomic::AtomicBool::new(false),
         applied_b: std::sync::atomic::AtomicBool::new(false),
         logout_hint: std::sync::atomic::AtomicBool::new(false),
@@ -204,9 +292,9 @@ pub async fn dgx_deploy_run(
 
     c.emit(0, "start", "DGX-Spark 双机直连一键部署开始");
     run_step!(&c, 1, "免密 SSH 配置", step1_ssh_key)?;
-    let (iface_a, iface_b) = run_step!(&c, 2, "光口探测", step2_iface)?;
-    c.iface_a = iface_a;
-    c.iface_b = iface_b;
+    let (links_a, links_b) = run_step!(&c, 2, "光口探测", step2_iface)?;
+    c.links_a = links_a;
+    c.links_b = links_b;
     run_step!(&c, 3, "固定 IP 配置", step3_netplan)?;
     run_step!(&c, 4, "连通性检测", step4_ping)?;
     run_step!(&c, 5, "Docker 检测安装", step5_docker)?;
@@ -395,8 +483,83 @@ fn same_up_set(a: &[(String, String)], b: &[(String, String)]) -> bool {
     a2 == b2
 }
 
-/// 返回 (iface_a, iface_b)
-async fn step2_iface(c: &Ctx) -> Result<(String, String), AppError> {
+/// 提取网卡名尾段 `f<N>np<M>`（只识别 Spark 风格命名；非该形态返回 None）
+fn iface_tail(iface: &str) -> Option<&str> {
+    let idx = iface.rfind('f')?;
+    let tail = &iface[idx..];
+    let rest = tail.strip_prefix('f')?;
+    let np = rest.find("np")?;
+    let n = &rest[..np];
+    let m = &rest[np + 2..];
+    if n.is_empty()
+        || m.is_empty()
+        || !n.bytes().all(|b| b.is_ascii_digit())
+        || !m.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    Some(tail)
+}
+
+/// PCIe twin 配对：在 Up 网卡里找与 `iface` 同尾段 `f<N>np<M>`、不同前缀的另一张网卡。
+/// 找不到 / 多于一个 → None（不猜测）。
+fn twin_of(iface: &str, up_ifaces: &[String]) -> Option<String> {
+    let tail = iface_tail(iface)?;
+    let mut found: Option<String> = None;
+    for other in up_ifaces {
+        if other == iface {
+            continue;
+        }
+        if iface_tail(other) == Some(tail) {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(other.clone());
+        }
+    }
+    found
+}
+
+/// 读取单台设备指定网卡当前 IPv4（不带掩码）：`ip -o -4 addr show dev <if> | awk '{print $4}'`
+async fn current_iface_ipv4(c: &Ctx, is_a: bool, iface: &str) -> Option<String> {
+    let cmd = format!(
+        "ip -o -4 addr show dev {} 2>/dev/null | awk '{{print $4}}' | head -1",
+        sh_quote(iface)
+    );
+    let res = if is_a {
+        local_run(&cmd, Duration::from_secs(15)).await
+    } else {
+        remote_run(c, &cmd, Duration::from_secs(20)).await
+    };
+    match res {
+        Ok((true, out, _)) => {
+            let s = out.trim();
+            if s.is_empty() {
+                None
+            } else {
+                Some(s.split('/').next().unwrap_or(s).to_string())
+            }
+        }
+        _ => None,
+    }
+}
+
+/// 判定主轨网卡：已配置过固定 IP（A 命中 IP_A、B 命中 IP_B）的网卡为主轨（已部署单轨机器稳定保留原网卡），
+/// 否则取探测列表首个（沿用旧行为）。
+async fn pick_primary(c: &Ctx, is_a: bool, list: &[(String, String)], want_ip: &str) -> String {
+    let want = want_ip.trim();
+    for (_, iface) in list {
+        if current_iface_ipv4(c, is_a, iface).await.as_deref() == Some(want) {
+            return iface.clone();
+        }
+    }
+    list.first().map(|(_, i)| i.clone()).unwrap_or_default()
+}
+
+/// 返回 (links_a, links_b)：有序 `(iface, addr_without_prefix)`，主轨在前
+async fn step2_iface(
+    c: &Ctx,
+) -> Result<(Vec<(String, String)>, Vec<(String, String)>), AppError> {
     // 探测命令：优先 ibdev2netdev，缺失时用 sysfs fallback（mlx5_core + operstate=up）
     let probe_cmd = "if command -v ibdev2netdev >/dev/null 2>&1; then ibdev2netdev 2>/dev/null; else \
          for d in /sys/class/net/*; do n=$(basename \"$d\"); drv=$(readlink \"$d/device/driver\" 2>/dev/null); drv=${drv##*/}; \
@@ -456,46 +619,133 @@ async fn step2_iface(c: &Ctx) -> Result<(String, String), AppError> {
         )));
     }
 
-    // 两侧 Up 集合一致 → 通过；netplan 只配置首个网卡（与手工流程一致，另一条是镜像/备用）
-    let iface_a = list_a[0].1.clone();
-    let iface_b = list_b[0].1.clone();
-    Ok((iface_a, iface_b))
+    // 两侧 Up 集合一致 → 通过。主轨优先选已配置固定 IP 的原网卡；双轨时再配对 PCIe twin
+    let primary_a = pick_primary(c, true, &list_a, IP_A).await;
+    let primary_b = pick_primary(c, false, &list_b, IP_B).await;
+    let names_a: Vec<String> = list_a.iter().map(|(_, i)| i.clone()).collect();
+    let names_b: Vec<String> = list_b.iter().map(|(_, i)| i.clone()).collect();
+
+    if !c.dual_rail {
+        c.emit(2, "run", "双轨配置已关闭：仅配置主轨");
+        return Ok((
+            vec![(primary_a, IP_A.to_string())],
+            vec![(primary_b, IP_B.to_string())],
+        ));
+    }
+
+    let twin_a = twin_of(&primary_a, &names_a);
+    let twin_b = twin_of(&primary_b, &names_b);
+    // 两侧主轨必须同名（插口方向一致 → Up 集合相同），且双方都能配出唯一 twin 才算成对；
+    // 仅一侧有 twin 或两侧主轨/twin 不匹配 → 按单轨配置
+    let paired = primary_a == primary_b
+        && iface_tail(&primary_a).is_some()
+        && twin_a.is_some()
+        && twin_b.is_some()
+        && twin_a == twin_b;
+    if !paired {
+        c.emit(2, "run", "未检测到成对的 PCIe twin 网口：本次按单轨配置");
+        return Ok((
+            vec![(primary_a, IP_A.to_string())],
+            vec![(primary_b, IP_B.to_string())],
+        ));
+    }
+    let twin_a = twin_a.unwrap();
+    let twin_b = twin_b.unwrap();
+    c.emit(
+        2,
+        "run",
+        &format!(
+            "A：主轨 {} → {}；第二轨 {} → {}",
+            primary_a, IP_A, twin_a, c.rail2_ip_a
+        ),
+    );
+    c.emit(
+        2,
+        "run",
+        &format!(
+            "B：主轨 {} → {}；第二轨 {} → {}",
+            primary_b, IP_B, twin_b, c.rail2_ip_b
+        ),
+    );
+    Ok((
+        vec![
+            (primary_a, IP_A.to_string()),
+            (twin_a, c.rail2_ip_a.clone()),
+        ],
+        vec![
+            (primary_b, IP_B.to_string()),
+            (twin_b, c.rail2_ip_b.clone()),
+        ],
+    ))
 }
 
 // ===== Step3 固定 IP =====
 
-/// 生成 netplan yaml。addr 接受纯 IP（IP_A/IP_B 常量，如 192.168.177.11）或
+/// 生成 netplan yaml（1–2 条轨道，主轨在前）。addr 接受纯 IP（IP_A/IP_B 常量，如 192.168.177.11）或
 /// 已带 /prefixlength 的写法（容错：避免误传已带 prefix 的地址产生 //24）。
-fn netplan_yaml(iface: &str, addr: &str) -> String {
-    let addr_with_prefix = if addr.contains('/') {
-        addr.to_string()
-    } else {
-        format!("{}/24", addr)
-    };
-    format!(
-        "network:\n  version: 2\n  renderer: networkd\n  ethernets:\n    {}:\n      dhcp4: no\n      addresses: [{}]\n",
-        iface, addr_with_prefix
-    )
+/// `links.len()==1` 时输出与旧版逐字节一致。
+fn netplan_yaml(links: &[(String, String)]) -> String {
+    assert!(
+        !links.is_empty() && links.len() <= 2,
+        "netplan_yaml 仅接受 1–2 条轨道"
+    );
+    let mut out = String::from("network:\n  version: 2\n  renderer: networkd\n  ethernets:\n");
+    for (iface, addr) in links {
+        let addr_with_prefix = if addr.contains('/') {
+            addr.clone()
+        } else {
+            format!("{}/24", addr)
+        };
+        out.push_str(&format!(
+            "    {}:\n      dhcp4: no\n      addresses: [{}]\n",
+            iface, addr_with_prefix
+        ));
+    }
+    out
 }
 
 /// 单台设备应用 netplan（is_a=true 走本机 sudo，false 走 B 远端 sudo）。
-/// 内部任一步失败 → 立即回滚这台设备（删除配置 + 恢复网络服务）并返回 Err。
-async fn apply_netplan(c: &Ctx, is_a: bool, iface: &str, addr: &str) -> Result<(), AppError> {
+/// 写前备份旧配置到 `.adm-bak`；内部任一步失败 → 立即回滚这台设备（恢复备份/删除配置 + 恢复网络服务）并返回 Err。
+async fn apply_netplan(c: &Ctx, is_a: bool, links: &[(String, String)]) -> Result<(), AppError> {
     let who = if is_a { "A" } else { "B" };
     let pass = if is_a { &c.a_pass } else { &c.b_pass };
 
-    // 1) 直接写入新配置（不做备份：40-cx7.yaml 通常不存在或由本流程唯一管理，
-    //    回滚 = 删除文件 / 重新生成），base64 传输 → /tmp → sudo cp，
-    //    避开管道与 sudo stdin 冲突
-    //    显式 chmod 600：netplan / NVIDIA DGX Spark 均要求 0600；cp 覆盖已存在文件时
-    //    会保留目标旧权限（首次部署则由 umask 决定），必须手动固化
-    c.emit(3, "run", &format!("{}：写入固定 IP {}（{}）", who, addr, iface));
+    // 0) 写前备份旧配置（.adm-bak 后缀不被 netplan 读取）
+    c.emit(
+        3,
+        "run",
+        &format!("{}：备份旧 netplan（存在时 → {}）", who, NETPLAN_BAK),
+    );
+    let bak = format!(
+        "if [ -f {f} ]; then echo '{p}' | sudo -S -p '' cp -f {f} {b}; fi",
+        f = NETPLAN_FILE,
+        b = NETPLAN_BAK,
+        p = sh_quote(pass)
+    );
+    let (ok, _, err) = if is_a {
+        local_run(&bak, Duration::from_secs(30)).await?
+    } else {
+        remote_run(c, &bak, Duration::from_secs(30)).await?
+    };
+    if !ok {
+        restore_one(c, is_a, links).await;
+        return Err(AppError::msg(format!("{} 备份旧 netplan 失败: {}", who, err)));
+    }
+
+    // 1) 写入新配置：base64 传输 → /tmp → sudo cp，避开管道与 sudo stdin 冲突；
+    //    显式 chmod 600（netplan / NVIDIA DGX Spark 均要求 0600，cp 覆盖会保留旧权限）
+    let first = &links[0];
+    let mut write_msg = format!("{}：写入固定 IP {}（{}）", who, first.1, first.0);
+    for (iface, addr) in links.iter().skip(1) {
+        write_msg.push_str(&format!(" + 第二轨 {}（{}）", addr, iface));
+    }
+    c.emit(3, "run", &write_msg);
     let write = format!(
         "echo {} | base64 -d > /tmp/adm-netplan-40.yaml && \
          echo '{}' | sudo -S -p '' cp /tmp/adm-netplan-40.yaml {} && \
          echo '{}' | sudo -S -p '' chmod 600 {} && \
          rm -f /tmp/adm-netplan-40.yaml",
-        sh_quote(&base64_of(&netplan_yaml(iface, addr))),
+        sh_quote(&base64_of(&netplan_yaml(links))),
         sh_quote(pass),
         NETPLAN_FILE,
         sh_quote(pass),
@@ -507,7 +757,7 @@ async fn apply_netplan(c: &Ctx, is_a: bool, iface: &str, addr: &str) -> Result<(
         remote_run(c, &write, Duration::from_secs(30)).await?
     };
     if !ok {
-        restore_one(c, is_a, iface).await;
+        restore_one(c, is_a, links).await;
         return Err(AppError::msg(format!("{} 写入 netplan 失败: {}", who, err)));
     }
 
@@ -525,7 +775,7 @@ async fn apply_netplan(c: &Ctx, is_a: bool, iface: &str, addr: &str) -> Result<(
         remote_run(c, &gen, Duration::from_secs(30)).await?
     };
     if !ok {
-        restore_one(c, is_a, iface).await;
+        restore_one(c, is_a, links).await;
         let detail = if out.trim().is_empty() { err } else { out.trim().to_string() };
         return Err(AppError::msg(format!(
             "{} netplan generate 失败（yaml 与现有 netplan 配置冲突？）: {}",
@@ -533,38 +783,50 @@ async fn apply_netplan(c: &Ctx, is_a: bool, iface: &str, addr: &str) -> Result<(
         )));
     }
 
-    // 3) 网卡移交 networkd（nmcli managed no）+ 重启 NetworkManager
+    // 3) 各网卡移交 networkd（nmcli managed no）+ 重启 NetworkManager
     c.emit(3, "run", &format!("{}：nmcli 移交网卡并重启 NetworkManager", who));
-    let nm = format!(
-        "echo '{}' | sudo -S -p '' nmcli device set {} managed no && \
-         echo '{}' | sudo -S -p '' systemctl restart NetworkManager",
-        sh_quote(pass),
-        sh_quote(iface),
+    let mut nm_parts: Vec<String> = Vec::new();
+    for (iface, _) in links {
+        nm_parts.push(format!(
+            "echo '{}' | sudo -S -p '' nmcli device set {} managed no",
+            sh_quote(pass),
+            sh_quote(iface)
+        ));
+    }
+    nm_parts.push(format!(
+        "echo '{}' | sudo -S -p '' systemctl restart NetworkManager",
         sh_quote(pass)
-    );
+    ));
+    let nm = nm_parts.join(" && ");
     let (ok, _, err) = if is_a {
         local_run(&nm, Duration::from_secs(90)).await?
     } else {
         remote_run(c, &nm, Duration::from_secs(90)).await?
     };
     if !ok {
-        restore_one(c, is_a, iface).await;
+        restore_one(c, is_a, links).await;
         return Err(AppError::msg(format!("{} 网卡移交失败: {}", who, err)));
     }
 
-    // 4) daemon-reload + 启用并重启 systemd-networkd + 校验 IP 生效
+    // 4) daemon-reload + 启用并重启 systemd-networkd + 逐条校验 IP 生效
     c.emit(3, "run", &format!("{}：重启 systemd-networkd 生效", who));
+    let mut checks: Vec<String> = Vec::new();
+    for (iface, addr) in links {
+        let ip = addr.split('/').next().unwrap_or(addr);
+        checks.push(format!(
+            "ip -4 addr show {} 2>/dev/null | grep -q \"{}/24\" || fail=1",
+            sh_quote(iface),
+            ip
+        ));
+    }
     let netd = format!(
-        "echo '{}' | sudo -S -p '' systemctl daemon-reload; \
-         echo '{}' | sudo -S -p '' systemctl enable --now systemd-networkd; \
-         echo '{}' | sudo -S -p '' systemctl restart systemd-networkd; sleep 3; \
-         if ip -4 addr show {} | grep -q \"{}/24\"; then echo NETD_OK; else echo NETD_FAIL; ip -4 addr show {} | head -5; fi",
-        sh_quote(pass),
-        sh_quote(pass),
-        sh_quote(pass),
-        sh_quote(iface),
-        addr,
-        sh_quote(iface)
+        "echo '{p}' | sudo -S -p '' systemctl daemon-reload; \
+         echo '{p}' | sudo -S -p '' systemctl enable --now systemd-networkd; \
+         echo '{p}' | sudo -S -p '' systemctl restart systemd-networkd; sleep 3; \
+         fail=0; {checks}; \
+         if [ \"$fail\" = 0 ]; then echo NETD_OK; else echo NETD_FAIL; ip -4 addr show | head -30; fi",
+        p = sh_quote(pass),
+        checks = checks.join("; ")
     );
     let (ok, out, err) = if is_a {
         local_run(&netd, Duration::from_secs(90)).await?
@@ -572,33 +834,54 @@ async fn apply_netplan(c: &Ctx, is_a: bool, iface: &str, addr: &str) -> Result<(
         remote_run(c, &netd, Duration::from_secs(90)).await?
     };
     if !ok {
-        restore_one(c, is_a, iface).await;
+        restore_one(c, is_a, links).await;
         return Err(AppError::msg(format!("{} 重启 systemd-networkd 失败: {}", who, err)));
     }
     if !out.contains("NETD_OK") {
-        restore_one(c, is_a, iface).await;
+        restore_one(c, is_a, links).await;
+        let want: Vec<String> = links
+            .iter()
+            .map(|(iface, addr)| format!("{}/24 @ {}", addr.split('/').next().unwrap_or(addr), iface))
+            .collect();
         return Err(AppError::msg(format!(
-            "{} 固定 IP 未生效（{} 上未出现 {}/24）\n{}",
-            who, iface, addr, out
+            "{} 固定 IP 未生效（缺少 {}）\n{}",
+            who,
+            want.join("、"),
+            out
         )));
     }
     Ok(())
 }
 
-/// 单台设备回滚网络配置（删除本流程写入的 netplan 文件 + nmcli managed yes + 重启 NM/networkd）
-async fn restore_one(c: &Ctx, is_a: bool, iface: &str) {
+/// 单台设备回滚网络配置：
+/// 若存在 `.adm-bak` 备份 → 恢复旧文件并删除备份；否则删除本流程写入的 netplan 文件；
+/// `netplan generate || true`；对恢复后配置中不存在的网卡交还 NetworkManager（`managed yes`）；
+/// 重启 NetworkManager / daemon-reload / 重启 systemd-networkd（全部 `|| true`）。
+async fn restore_one(c: &Ctx, is_a: bool, links: &[(String, String)]) {
     let pass = if is_a { &c.a_pass } else { &c.b_pass };
-    let script = format!(
-        "echo '{p}' | sudo -S -p '' rm -f {f}; \
-         echo '{p}' | sudo -S -p '' netplan generate || true; \
-         echo '{p}' | sudo -S -p '' nmcli device set {ifc} managed yes || true; \
-         echo '{p}' | sudo -S -p '' systemctl restart NetworkManager || true; \
-         echo '{p}' | sudo -S -p '' systemctl daemon-reload || true; \
-         echo '{p}' | sudo -S -p '' systemctl restart systemd-networkd || true",
+    let p = sh_quote(pass);
+    let mut parts: Vec<String> = Vec::new();
+    parts.push(format!(
+        "if [ -f {b} ]; then echo '{p}' | sudo -S -p '' cp -f {b} {f} && echo '{p}' | sudo -S -p '' rm -f {b}; \
+         else echo '{p}' | sudo -S -p '' rm -f {f}; fi",
+        b = NETPLAN_BAK,
         f = NETPLAN_FILE,
-        p = sh_quote(pass),
-        ifc = iface
-    );
+        p = p
+    ));
+    parts.push(format!("echo '{p}' | sudo -S -p '' netplan generate || true", p = p));
+    for (iface, _) in links {
+        parts.push(format!(
+            "if ! ( [ -f {f} ] && grep -q {ifc} {f} ); then echo '{p}' | sudo -S -p '' nmcli device set {ifq} managed yes || true; fi",
+            f = NETPLAN_FILE,
+            ifc = sh_quote(&format!("{}:", iface)),
+            ifq = sh_quote(iface),
+            p = p
+        ));
+    }
+    parts.push(format!("echo '{p}' | sudo -S -p '' systemctl restart NetworkManager || true", p = p));
+    parts.push(format!("echo '{p}' | sudo -S -p '' systemctl daemon-reload || true", p = p));
+    parts.push(format!("echo '{p}' | sudo -S -p '' systemctl restart systemd-networkd || true", p = p));
+    let script = parts.join("; ");
     let _ = if is_a {
         local_run(&script, Duration::from_secs(90)).await
     } else {
@@ -606,15 +889,34 @@ async fn restore_one(c: &Ctx, is_a: bool, iface: &str) {
     };
 }
 
-/// 先判断后执行：检测单台设备 netplan 是否已含目标配置。
-/// 已配置 → 返回 true（跳过整个应用流程，避免重复重启网络服务造成抖动）。
-async fn need_netplan(c: &Ctx, is_a: bool, iface: &str, addr: &str) -> Result<bool, AppError> {
+/// 先判断后执行：检测单台设备 netplan 与实时 IP 是否都已包含全部轨道。
+/// 全部满足 → 返回 true（跳过整个应用流程，避免重复重启网络服务造成抖动）；
+/// 已部署单轨机器因缺第二轨条目 + IP → 返回 false，触发幂等补配。
+async fn need_netplan(c: &Ctx, is_a: bool, links: &[(String, String)]) -> Result<bool, AppError> {
     let who = if is_a { "A" } else { "B" };
+    let mut checks: Vec<String> = Vec::new();
+    checks.push(format!("[ -f {f} ] || ok=0", f = NETPLAN_FILE));
+    for (iface, addr) in links {
+        let ip = addr.split('/').next().unwrap_or(addr);
+        checks.push(format!(
+            "grep -q {ifc} {f} || ok=0",
+            ifc = sh_quote(&format!("{}:", iface)),
+            f = NETPLAN_FILE
+        ));
+        checks.push(format!(
+            "grep -q {cidr} {f} || ok=0",
+            cidr = sh_quote(&format!("{}/24", ip)),
+            f = NETPLAN_FILE
+        ));
+        checks.push(format!(
+            "ip -4 addr show dev {ifq} 2>/dev/null | grep -q {cidr} || ok=0",
+            ifq = sh_quote(iface),
+            cidr = sh_quote(&format!("{}/24", ip))
+        ));
+    }
     let cmd = format!(
-        "if [ -f {f} ] && grep -q \"{ifc}:\" {f} && grep -q \"{addr}/24\" {f}; then echo NETPLAN_READY; else echo NETPLAN_NEED; fi",
-        f = NETPLAN_FILE,
-        ifc = iface,
-        addr = addr
+        "ok=1; {checks}; if [ \"$ok\" = 1 ]; then echo NETPLAN_READY; else echo NETPLAN_NEED; fi",
+        checks = checks.join("; ")
     );
     let (ok, out, err) = if is_a {
         local_run(&cmd, Duration::from_secs(30)).await?
@@ -630,24 +932,48 @@ async fn need_netplan(c: &Ctx, is_a: bool, iface: &str, addr: &str) -> Result<bo
 async fn step3_netplan(c: &Ctx) -> Result<(), AppError> {
     c.emit(3, "run", "应用前确认：渲染器 networkd，禁用 netplan apply（DGX-Spark 坑）");
     // 先判断后执行：已配置好的设备跳过（不重启网络服务）
-    match need_netplan(c, true, &c.iface_a, IP_A).await? {
-        true => c.emit(3, "run", &format!("A：{} 已包含 {}，跳过", NETPLAN_FILE, IP_A)),
+    match need_netplan(c, true, &c.links_a).await? {
+        true => c.emit(
+            3,
+            "run",
+            &format!(
+                "A：{} 已包含全部轨道（{}），跳过",
+                NETPLAN_FILE,
+                c.links_a
+                    .iter()
+                    .map(|(i, a)| format!("{} → {}", i, a))
+                    .collect::<Vec<_>>()
+                    .join("、")
+            ),
+        ),
         false => {
-            if let Err(e) = apply_netplan(c, true, &c.iface_a, IP_A).await {
-                c.emit(3, "rollback", "A 固定 IP 配置失败，已回滚（删除 40-cx7.yaml 并恢复网络服务）");
+            if let Err(e) = apply_netplan(c, true, &c.links_a).await {
+                c.emit(3, "rollback", "A 固定 IP 配置失败，已回滚（恢复备份/删除 40-cx7.yaml 并恢复网络服务）");
                 return Err(e);
             }
             c.applied_a.store(true, std::sync::atomic::Ordering::Relaxed);
         }
     }
-    match need_netplan(c, false, &c.iface_b, IP_B).await? {
-        true => c.emit(3, "run", &format!("B：{} 已包含 {}，跳过", NETPLAN_FILE, IP_B)),
+    match need_netplan(c, false, &c.links_b).await? {
+        true => c.emit(
+            3,
+            "run",
+            &format!(
+                "B：{} 已包含全部轨道（{}），跳过",
+                NETPLAN_FILE,
+                c.links_b
+                    .iter()
+                    .map(|(i, a)| format!("{} → {}", i, a))
+                    .collect::<Vec<_>>()
+                    .join("、")
+            ),
+        ),
         false => {
-            if let Err(e) = apply_netplan(c, false, &c.iface_b, IP_B).await {
+            if let Err(e) = apply_netplan(c, false, &c.links_b).await {
                 c.emit(3, "rollback", "B 固定 IP 配置失败，已回滚 B；同步回滚 A 固定 IP 配置");
                 // 仅恢复本部署应用过的 A（跳过=用户原有配置，不动）
                 if c.applied_a.load(std::sync::atomic::Ordering::Relaxed) {
-                    restore_one(c, true, &c.iface_a).await;
+                    restore_one(c, true, &c.links_a).await;
                 }
                 return Err(e);
             }
@@ -705,17 +1031,62 @@ async fn step4_ping(c: &Ctx) -> Result<(), AppError> {
         return Err(AppError::msg("B→A 光口免密 SSH 验证失败".to_string()));
     }
     c.emit(4, "run", "双向直连正常（双向 ping + 双向免密 SSH）");
+
+    // 双轨：追加第二轨双向探测（不参与回滚判定；失败仅 WARN，TensorFold 启动时自动降级单轨）
+    if c.links_a.len() > 1 && c.links_b.len() > 1 {
+        let twin_a = &c.links_a[1].0;
+        let twin_b = &c.links_b[1].0;
+        let ok_a = local_run(
+            &format!(
+                "ping -c 2 -W 2 -I {} {}",
+                sh_quote(twin_a),
+                sh_quote(&c.rail2_ip_b)
+            ),
+            Duration::from_secs(20),
+        )
+        .await
+        .map(|(ok, _, _)| ok)
+        .unwrap_or(false);
+        let ok_b = remote_run(
+            c,
+            &format!(
+                "ping -c 2 -W 2 -I {} {}",
+                sh_quote(twin_b),
+                sh_quote(&c.rail2_ip_a)
+            ),
+            Duration::from_secs(30),
+        )
+        .await
+        .map(|(ok, _, _)| ok)
+        .unwrap_or(false);
+        if ok_a && ok_b {
+            c.emit(
+                4,
+                "run",
+                &format!("第二轨连通正常（{} ↔ {}）", twin_a, twin_b),
+            );
+        } else {
+            c.emit(
+                4,
+                "run",
+                &format!(
+                    "第二轨不可达（{} ↔ {}）：不阻断，本次按单轨可用；TensorFold 启动探测会自动降级单轨",
+                    twin_a, twin_b
+                ),
+            );
+        }
+    }
     Ok(())
 }
 
 async fn rollback_both(c: &Ctx) {
-    c.emit(4, "rollback", "直连校验失败，回滚 A/B 固定 IP 配置（删除配置文件并恢复网络服务）");
+    c.emit(4, "rollback", "直连校验失败，回滚 A/B 固定 IP 配置（恢复备份/删除配置文件并恢复网络服务）");
     // 仅回滚本部署应用过的设备（跳过=用户原有配置，回滚会破坏原状）
     if c.applied_a.load(std::sync::atomic::Ordering::Relaxed) {
-        restore_one(c, true, &c.iface_a).await;
+        restore_one(c, true, &c.links_a).await;
     }
     if c.applied_b.load(std::sync::atomic::Ordering::Relaxed) {
-        restore_one(c, false, &c.iface_b).await;
+        restore_one(c, false, &c.links_b).await;
     }
     c.emit(4, "rollback_done", "");
 }
@@ -1058,19 +1429,92 @@ mod tests {
     #[test]
     fn netplan_yaml_shape() {
         // 传入纯 IP（与 IP_A/IP_B 常量一致），生成必须带 /24 prefix
-        let y = netplan_yaml("enp1s0f1np1", "192.168.177.11");
+        let y = netplan_yaml(&[("enp1s0f1np1".to_string(), "192.168.177.11".to_string())]);
         assert!(y.contains("    enp1s0f1np1:"));
         assert!(y.contains("addresses: [192.168.177.11/24]"));
         assert!(y.contains("dhcp4: no"));
         assert!(!y.contains("apply"));
+        // 单网口输出与旧版逐字节一致
+        assert_eq!(
+            y,
+            "network:\n  version: 2\n  renderer: networkd\n  ethernets:\n    enp1s0f1np1:\n      dhcp4: no\n      addresses: [192.168.177.11/24]\n"
+        );
+    }
+
+    #[test]
+    fn netplan_yaml_dual_iface() {
+        let links = vec![
+            ("enp1s0f1np1".to_string(), "192.168.177.11".to_string()),
+            ("enP2p1s0f1np1".to_string(), "192.168.178.11".to_string()),
+        ];
+        let y = netplan_yaml(&links);
+        assert!(y.contains("    enp1s0f1np1:\n      dhcp4: no\n      addresses: [192.168.177.11/24]\n"));
+        assert!(y.contains("    enP2p1s0f1np1:\n      dhcp4: no\n      addresses: [192.168.178.11/24]\n"));
+        assert_eq!(y.matches("dhcp4: no").count(), 2);
     }
 
     #[test]
     fn netplan_yaml_idempotent_on_already_prefixed() {
         // 已带 prefix 不应产生 //24
-        let y = netplan_yaml("enp1s0f1np1", "192.168.177.11/24");
+        let y = netplan_yaml(&[("enp1s0f1np1".to_string(), "192.168.177.11/24".to_string())]);
         assert!(y.contains("addresses: [192.168.177.11/24]"));
         assert!(!y.contains("//24"));
+    }
+
+    #[test]
+    fn validate_rail2_accepts_defaults_and_disabled() {
+        assert!(validate_rail2_ip(true, "192.168.178.11", "192.168.178.12").is_ok());
+        assert!(validate_rail2_ip(true, "10.1.2.3", "10.1.2.4").is_ok());
+        // 关闭双轨不校验两 IP（空也通过）
+        assert!(validate_rail2_ip(false, "", "").is_ok());
+    }
+
+    #[test]
+    fn validate_rail2_rejects_invalid_cases() {
+        // 空值
+        assert!(validate_rail2_ip(true, "", "192.168.178.12").is_err());
+        assert!(validate_rail2_ip(true, "192.168.178.11", " ").is_err());
+        // 非法 IPv4 / 带掩码
+        assert!(validate_rail2_ip(true, "192.168.178.11/24", "192.168.178.12").is_err());
+        assert!(validate_rail2_ip(true, "not-an-ip", "192.168.178.12").is_err());
+        assert!(validate_rail2_ip(true, "192.168.178.999", "192.168.178.12").is_err());
+        // 两 IP 相同
+        assert!(validate_rail2_ip(true, "192.168.178.11", "192.168.178.11").is_err());
+        // 与主轨 IP 相同
+        assert!(validate_rail2_ip(true, IP_A, "192.168.178.12").is_err());
+        assert!(validate_rail2_ip(true, "192.168.178.11", IP_B).is_err());
+        // 不同 /24
+        assert!(validate_rail2_ip(true, "192.168.178.11", "192.168.179.12").is_err());
+        // 落在主轨网段
+        assert!(validate_rail2_ip(true, "192.168.177.21", "192.168.177.22").is_err());
+    }
+
+    #[test]
+    fn twin_of_pairs_by_tail_only() {
+        let all = vec![
+            "enp1s0f1np1".to_string(),
+            "enP2p1s0f1np1".to_string(),
+            "enp1s0f0np0".to_string(),
+        ];
+        assert_eq!(
+            twin_of("enp1s0f1np1", &all),
+            Some("enP2p1s0f1np1".to_string())
+        );
+        assert_eq!(
+            twin_of("enP2p1s0f1np1", &all),
+            Some("enp1s0f1np1".to_string())
+        );
+        // f0np0 无同尾设备
+        assert_eq!(twin_of("enp1s0f0np0", &all), None);
+        // 非 Spark 风格命名
+        assert_eq!(twin_of("eth0", &all), None);
+        // 多于一个候选 → 不猜测
+        let dup = vec![
+            "enp1s0f1np1".to_string(),
+            "enP2p1s0f1np1".to_string(),
+            "enP3p1s0f1np1".to_string(),
+        ];
+        assert_eq!(twin_of("enp1s0f1np1", &dup), None);
     }
 
     #[test]

@@ -25,17 +25,17 @@ crates/adm-core/    业务逻辑（docker / ssh / 下载 / 模型管理），不
   src/ctx.rs        Ctx（state + paths + EventBus），Deref<Target=AppState> 兼容历史字段访问
   src/lifecycle.rs  cleanup_processes（SIGINT/SIGTERM 时停容器/杀进程树）
   src/common/       config / error / ssh(+ssh_pw) / types / utils（platform 等）
-  src/pages/        index / hardware / model_list / settings / dgx_deploy / comfyui
+  src/pages/        index / hardware / model_list / settings / dgx_deploy / comfyui / tensorfold
 crates/adm-server/  axum：router / rpc / events(SSE) / auth / static_files / test_ui
 crates/adm-cli/     bin `adm-dgxSpark`（clap）：serve（默认）/ status / model / config / logs / doctor / token / service / version
 web/                前端源码（index.html + views/*.js + i18n.js + api.js + types.d.ts + model_types.json），include_dir 内嵌
  doc/                规格与方案文档
-scripts/docker/     ComfyUI/镜像构建脚本（不参与编译）
+scripts/docker/     ComfyUI / TensorFold 镜像构建脚本与随仓库静态资源（不参与编译）
 ```
 
 ## HTTP 契约（契约源：`doc/web-cli-implementation-spec.md`）
 
-- `POST /api/rpc/<cmd>`：38 个命令，参数 camelCase，返回 `{ok:true,data}` / `{ok:false,code,error}`（400/401/404/409/499/500）。
+- `POST /api/rpc/<cmd>`：40 个命令，参数 camelCase，返回 `{ok:true,data}` / `{ok:false,code,error}`（400/401/404/409/499/500）。
 - `GET /api/events?topics=a,b`：SSE；缺省不含 `model-log`（需显式订阅）；心跳 15s。
 - 鉴权：默认强制 token（`<data>/token`，首启生成）；浏览器登录换 HttpOnly cookie，CLI 用 `Authorization: Bearer`。
 - 登录失败限速：同 IP 连续 5 次失败后 10s 内拒绝；Host 不做白名单校验（任意域名/IP 均可访问）。
@@ -65,23 +65,25 @@ scripts/docker/     ComfyUI/镜像构建脚本（不参与编译）
 | `model-started` / `model-stopped` | `model_id`、`port` |
 | `image-push-progress` / `model-sync-progress` | `ip`、`phase`、`percent`、`detail` |
 | `dgx-zero-deploy` | `step`、`phase`、`detail` |
+| `tensorfold-prepare` | `model_id`、`step`、`phase`、`detail`、`percent`（可选） |
 | `sudo-permission-fixed` | `group`、`verified`、`needLogout` |
 | `model-log` | `model_id`、`line`、`source` |
 
 ## 关键业务约束（改代码前必读）
 
-- **引擎分发**：`start_model` 按清单 `engine` 走 vLLM（`start_vllm_docker`）/ SGLang（`start_sglang_docker`）/ ComfyUI（`start_comfyui_docker`）/ 多机（`start_multi_node`，双引擎）。容器名 `adm-<engine>-<model>[-rank-<R>]`。
+- **引擎分发**：`start_model` 按清单 `engine` 走 vLLM（`start_vllm_docker`）/ SGLang（`start_sglang_docker`）/ ComfyUI（`start_comfyui_docker`）/ 多机（`start_multi_node`，双引擎）/ TensorFold（`start_tensorfold_dual_node`，双机 TP=2 + 视觉 sidecar，`tensorfold_prepare` 幂等准备）。容器名 `adm-<engine>-<model>[-rank-<R>]`（TensorFold：`adm-tensorfold-<model>-rank-{0,1}` / `-vision`）。
 - **镜像**：由清单 `engine_image`（优先）/ `vllm_image` 唯一指定；拉取只在模型下载阶段（`finish_model_download`），启动只做预检。
 - **参数权威源**：spark-arena/eugr 定制镜像 → `github.com/eugr/spark-vllm-docker`；官方镜像 → `docs.vllm.ai` + 镜像内 `vllm serve --help`。SGLang → 官方文档 + `sglang.launch_server --help`。
 - **多机硬规则**：no-Ray（`--distributed-executor-backend mp`）；`--nnodes/--node-rank/--master-addr/--master-port/--headless/--tensor-parallel-size` 由后端统一追加，用户 `vllm_flags` 里不要写；worker 先起、head 后起。
 - **启动防重**：`AppState.start_in_progress` + `StartGuard`；镜像与权重下载互斥（`pulling_images`）。
 - **测试页 timings**：代理注入 `stream_options.include_usage`，在 `[DONE]` 前合成 llama.cpp 格式 `timings`（有单测）。
-- **DGX 直连部署**：`dgx_deploy_run` 7 步幂等 + 回滚；**绝不 `netplan apply`**；提权走 stdin 送密码，密码不进 argv；事件 detail 统一 `redact()`。
+- **DGX 直连部署**：`dgx_deploy_run` 7 步幂等 + 回滚；**绝不 `netplan apply`**；提权走 stdin 送密码，密码不进 argv；事件 detail 统一 `redact()`。双轨 RoCEv2 扩展详见 `doc/deepseek-v41-flash-1214-dual-node-deploy-plan.md` §4.7/§5.7（`multi_node_args.dual_rail` 默认 `true`、`rail2_ip_a=192.168.178.11`、`rail2_ip_b=192.168.178.12`；`dual_rail=false` 时仅配主轨，旧行为不变）。
+- **TensorFold 双机（DeepSeek-V4.1-Flash-1214）**：镜像必须先在 head 本地构建（`scripts/docker/dsv41-tensorfold/build-image.sh`，默认 `tensorfold-dsv41:dsv41-mul1-tp2-<hash12>`，不依赖 registry），`start` 只预检不拉取；全部参数只从清单 `vllm_env` 解析（不新增页面调参）；运行仅 Linux `dgx-spark-128G` 且需 2 台节点；第二轨不可达自动 WARN 降级单轨；`tensorfold_busy` 与下载/启动互斥；日志走 `model_log`（tag `TENSORFOLD` 归 `docker` 源 / `model.runtime`）。详细契约见部署规格文档。
 - **Docker 权限**：本机与远端统一 `docker_perm` 探测（按 socket 实际属组），pkexec 仅在存在图形会话时尝试，否则返回可复制的终端命令。
 
 ## 模型清单
 
-远程 `https://adm.tuduoduo.top/b/model.json`（本地示例 `doc/model.json`）。关键字段：`model_download_files`（仓库条目 `org/name[/路径或通配]` 或完整 URL）、`engine`、`engine_image`、`vllm_image`、`vllm_flags`、`vllm_env`、`vllm_extra_mounts`、`engine_command`、`engine_ready_patterns`、`engine_ready_probe`、`engine_ready_path`、`support_video`、`hidden_in_list`。
+远程 `https://adm.tuduoduo.top/b/model.json`（本地示例 `doc/model.json`）。关键字段：`model_download_files`（仓库条目 `org/name[/路径或通配]` 或完整 URL）、`engine`、`engine_image`、`vllm_image`、`vllm_flags`、`vllm_env`、`vllm_extra_mounts`、`engine_command`、`engine_ready_patterns`、`engine_ready_probe`、`engine_ready_path`、`support_video`、`hidden_in_list`。`engine=tensorfold` 时只使用 `vllm_env`（参数白名单见规格 §4.2）与 `engine_image`，忽略 `vllm_flags` / `vllm_extra_mounts`。
 
 ## 构建与发布
 
@@ -98,4 +100,5 @@ scripts/docker/     ComfyUI/镜像构建脚本（不参与编译）
 | `doc/dgx-direct-zero-deploy-plan.md` | DGX 双机直连部署方案 |
 | `doc/logging.md` | 统一 JSONL 运行日志：schema、分类、jq 查询与 AI 分析用法 |
 | `doc/minimax-h3-single-node-deploy-plan.md` | MiniMax-H3（ComfyUI）方案 |
+| `doc/deepseek-v41-flash-1214-dual-node-deploy-plan.md` | DeepSeek-V4.1-Flash-1214 双机部署实施规格（2× DGX Spark · TensorFold EXL3，已实现 v1） |
 | `doc/model.json` | 模型清单示例 |

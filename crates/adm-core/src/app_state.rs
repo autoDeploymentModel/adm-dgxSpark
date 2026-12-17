@@ -31,6 +31,14 @@ pub struct AppState {
     /// 「预期停止」标记（模型 ID）：由 stop_model / 退出清理设置，由退出监控线程消费。
     /// 保存模型 ID 而非 bool，避免旧进程的退出监控在新模型启动后误命中。
     pub stop_expected: Mutex<Option<String>>,
+    /// TensorFold 双机准备互斥锁（Some = 正在准备，值 = model_id）
+    pub tensorfold_busy: Mutex<Option<String>>,
+    /// TensorFold 内存看门狗任务取消句柄
+    pub tensorfold_watchdog: Mutex<Option<tokio::task::AbortHandle>>,
+    /// TensorFold 容器日志转发任务取消句柄
+    pub tensorfold_tasks: Mutex<Vec<tokio::task::AbortHandle>>,
+    /// TensorFold 存活监控任务取消句柄
+    pub tensorfold_liveness: Mutex<Option<tokio::task::AbortHandle>>,
 }
 
 /// 「停止中」守卫：只有非正常返回（`?` bail）才清除标记；
@@ -89,6 +97,10 @@ impl AppState {
             model_generation: Mutex::new(0),
             start_in_progress: Mutex::new(false),
             stop_expected: Mutex::new(None),
+            tensorfold_busy: Mutex::new(None),
+            tensorfold_watchdog: Mutex::new(None),
+            tensorfold_tasks: Mutex::new(Vec::new()),
+            tensorfold_liveness: Mutex::new(None),
         }
     }
 

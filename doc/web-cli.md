@@ -102,7 +102,7 @@ adm-dgxSpark version
 |---|---|
 | `GET /api/health` | 版本 / pid / uptime / 运行模型（免鉴权） |
 | `POST /api/auth/login` | `{token}` → Set-Cookie |
-| `POST /api/rpc/<cmd>` | 38 个命令，参数 camelCase |
+| `POST /api/rpc/<cmd>` | 40 个命令，参数 camelCase（含 TensorFold `tensorfold_setup_status` / `tensorfold_prepare`） |
 | `GET /api/events?topics=a,b` | SSE 事件流（缺省不含 `model-log`） |
 | `GET /test-ui/` | 原生 HTML/CSS/ESM 测试页（标准 OpenAI 同源代理） |
 | `POST /api/auth/logout` | 退出登录 |
@@ -115,6 +115,7 @@ RPC 成功：`{"ok":true,"data":...}`；失败：`{"ok":false,"code":"...","erro
 - 模型：`<data>/models/<model_id>/`（含 `.done`）
 - 日志：`<data>/logs/YYYY-MM-DD.jsonl`（一天一个文件，保留 7 天），统一 JSONL：`source=web|cli|docker|core` + `category` / `tag` / `model_id` / `stream` 分类；旧版 `.log` 只读兼容。设置页展示为格式化文本、导出 `.jsonl`；`adm-dgxSpark logs --json` 输出原始 JSONL。格式与 jq 示例见 [`logging.md`](logging.md)。
 - 会话：`<data>/sessions.json`；pid：`<data>/adm.pid`
+- TensorFold：`<data>/tensorfold/{cache,state,refs,vision}/`（Engram 源/打包、运行时资产、prepared 指纹、rank-secret、seccomp、参考树；worker 侧为 `~/.cache/dsv41-tensorfold/` 与 `~/.local/state/dsv41-tensorfold/`）；主权重仍为 `<data>/models/<model_id>/`
 
 ## 8. 排障
 
@@ -133,3 +134,13 @@ RPC 成功：`{"ok":true,"data":...}`；失败：`{"ok":false,"code":"...","erro
 ## 9. 从桌面版迁移
 
 数据目录完全沿用（`~/.local/share/com.adm.be/`），`config.json`、`models/`、`logs/` 无需迁移。桌面版与 Web 版可共存但不建议同时运行（会争用容器名与端口）。
+
+## 10. TensorFold 双机（DeepSeek-V4.1-Flash-1214）
+
+适用：2× DGX Spark（128 GB，Linux），`model.json` 中 `engine: "tensorfold"` 的条目（`model_id: DeepSeek-V4.1-Flash-1214`，EXL3 mul1 · TP=2）。契约与实现细节见 [`deepseek-v41-flash-1214-dual-node-deploy-plan.md`](deepseek-v41-flash-1214-dual-node-deploy-plan.md)。
+
+1. **本地构建镜像（head）**：先 `sudo nvidia-smi -lgc 0,2200`（可选，稳定频率），然后执行 `./scripts/docker/dsv41-tensorfold/build-image.sh`；默认产出 `tensorfold-dsv41:dsv41-mul1-tp2-<hash12>`（不推/不拉 registry，可 `--base` 换基础镜像前缀、`--save` 导出、`--tag` 自定义；自定义 tag 时同步改 `model.json` 的 `engine_image`）。启动只做本地预检，缺失会提示执行该脚本。
+2. **双轨 RoCEv2 直连**：设置页「DGX直连配置」勾选「启用双轨 RoCEv2」（默认开启；主轨 `192.168.177.11/12`，第二轨默认 `192.168.178.11/12`），填好 A/B 密码后点「开始一键部署」。已部署单轨的机器可勾选保存后重新点一次一键部署幂等补配（写前自动备份 `/etc/netplan/40-cx7.yaml.adm-bak`，失败自动恢复）；关闭双轨仅配主轨。第二轨不可达时 TensorFold 自动降级单轨并记 WARN（不阻断，all-gather 约慢 1.8×）。
+3. **准备**：首页模型卡片点「准备」打开准备弹窗：① 镜像（本机→`docker save | ssh docker load` 同步 worker）② 主权重（用卡片「下载」按钮，落 `<data>/models/<model_id>` 并 rsync 到 worker）③ Engram（hfd 拉取后两 rank 打包）④ 资产（token-map / rope / triton AOT）⑤ 就绪（指纹）。全部幂等，可按「一键准备 / 重新准备」；步骤不重复生成，日志写入统一 JSONL（设置 → 运行日志，tag `TENSORFOLD`）。弹窗只读展示清单 `vllm_env` 参数；修改 `CONTEXT/POOL_TOKENS/PARALLEL/DRAFTS/KV_SPLIT` 后需重新一键准备。
+4. **启停与接口**：就绪后点卡片「启动」（未就绪不会发 `start_model`，只弹准备弹窗）；按 worker rank1 → head rank0 → vision sidecar 顺序启动，等 `GET http://127.0.0.1:<PORT>/v1/models` 就绪并做冒烟（冒烟失败仅 WARN 保持运行），发 `model-started`（`port`）；`stop_model` 停两 rank 与 vision 并清理 `adm-tensorfold-*` 容器。对外接口 `http://<head>:<PORT>/v1`（`PORT` 取清单 `vllm_env`，默认 8888）；浏览器测试走底部「测试」Tab（无独立 WebUI）。同一时间只允许运行一个模型；准备与下载/启动互斥（占用时返回「双机准备进行中，请稍候」）。
+5. **排查**：弹窗状态行显示 worker SSH、链路（双轨轨数 / 单轨降级原因）、内存、磁盘；`tensorfold_setup_status` 可随时查询；`read_log` / `logs --json` 过滤 `tag==TENSORFOLD`。日志目录：head `<data>/logs`，其中模型容器日志由 `logger::model_log` 落盘（`category=model.runtime`）。

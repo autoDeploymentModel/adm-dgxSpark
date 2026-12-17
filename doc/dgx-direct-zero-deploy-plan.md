@@ -1,6 +1,8 @@
 # DGX-Spark 双机直连 · 一键从零部署 —— 开发计划
 
-> 状态：**已实现（v1）**——实现说明：密码 SSH 基建采用 russh（ring 后端，`common/ssh_pw.rs`）；部署成功自动写回多机互联节点表（决策 ② 采纳）；MTU 未设置（决策 ⑦ 不采纳）。代码：`src-tauri/src/pages/dgx_deploy.rs` / `src-tauri/src/common/ssh_pw.rs` / `src/views/settings.js`（`panel-multinode` 顶部卡片）。
+> 状态：**已实现（v1）**——实现说明：密码 SSH 基建采用 russh（ring 后端，`common/ssh_pw.rs`）；部署成功自动写回多机互联节点表（决策 ② 采纳）；MTU 未设置（决策 ⑦ 不采纳）。代码：`crates/adm-core/src/pages/dgx_deploy.rs` / `crates/adm-core/src/common/ssh_pw.rs` / `web/views/settings.js`（`panel-multinode` 顶部卡片）。
+>
+> **2026-12-16 双轨 RoCEv2 扩展（已实现）**：step2/3/4 支持 PCIe twin 双网口（主轨 `192.168.177.11/12` + 第二轨 `multi_node_args.rail2_ip_a/rail2_ip_b`，默认 `192.168.178.11/12`，`dual_rail` 默认 `true`；`dual_rail=false` 时行为与旧版逐字节一致）。step2 配对 twin 并识别已部署主轨（单侧缺 twin 自动降级单轨）；step3 写前备份 `/etc/netplan/40-cx7.yaml.adm-bak`、多网口 netplan + `need_netplan` 逐口校验 + 失败恢复备份（已部署单轨机器重跑即幂等补配）；step4 追加第二轨 ping，失败仅 WARN 不阻断、不参与回滚；事件形状与 7 步编号不变。契约与测试见 `doc/deepseek-v41-flash-1214-dual-node-deploy-plan.md` §4.7 / §5.7 / §7。
 > 关联背景：设置页「DGX直连配置」（`panel-multinode`）已有多机互联手动配置能力（光口 IP 需用户手工配好）。本文档新增 **一键从零部署**，覆盖「买线 → 插线 → 免密 SSH → 固定 IP → 连通检测 → Docker → 权限」全流程。
 
 ---

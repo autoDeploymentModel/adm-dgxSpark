@@ -69,6 +69,40 @@ pub fn validate_ssh_user(user: &str) -> Result<(), AppError> {
     Ok(())
 }
 
+/// 构造指向远端节点的 `ssh` 命令（与 [`ssh_run`] 相同的免交互选项）：
+/// 供流式管道（`docker save | ssh docker load`）、stdin 写入文件、`docker logs -f` 等使用。
+pub fn ssh_command_tokio(
+    host: &str,
+    user: &str,
+    port: u16,
+    key: Option<&str>,
+    cmd: &str,
+) -> tokio::process::Command {
+    let mut ssh = tokio::process::Command::new("ssh");
+    ssh.arg("-o").arg("BatchMode=yes")
+        .arg("-o").arg("ConnectTimeout=5")
+        .arg("-o").arg("StrictHostKeyChecking=accept-new")
+        .arg("-o").arg("ServerAliveInterval=15")
+        .arg("-p").arg(port.to_string());
+    if let Some(k) = key.filter(|k| !k.trim().is_empty()) {
+        ssh.arg("-i").arg(k.trim());
+    }
+    ssh.arg(format!("{}@{}", user.trim(), host.trim())).arg(cmd);
+    ssh
+}
+
+/// 远端 scp 命令构造（仅密钥认证，与 ssh_command_tokio 同选项）
+pub fn scp_command_tokio(key: Option<&str>, port: u16) -> tokio::process::Command {
+    let mut scp = tokio::process::Command::new("scp");
+    scp.arg("-q").arg("-P").arg(port.to_string())
+        .arg("-o").arg("BatchMode=yes")
+        .arg("-o").arg("StrictHostKeyChecking=accept-new");
+    if let Some(k) = key.filter(|k| !k.trim().is_empty()) {
+        scp.arg("-i").arg(k.trim());
+    }
+    scp
+}
+
 /// 在远端执行命令，返回 (status_success, stdout, stderr)。
 ///
 /// - `key`：私钥路径（`-i`），None 时用 ssh-agent / 默认 key

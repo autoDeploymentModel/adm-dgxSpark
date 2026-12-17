@@ -58,12 +58,11 @@ ADM-BE 是面向 **DGX Spark（GB10 / sm_121）** 的本地大模型部署工具
 
 ## 支持的模型
 
-模型清单来自远程 `https://adm.tuduoduo.top/b/model.json`（本地示例 `doc/model.json`）。当前线上 7 个条目，均为 `dgx-spark-128G` 适配：
+模型清单来自远程 `https://adm.tuduoduo.top/b/model.json`（本地示例 `doc/model.json`）。当前线上 6 个条目，均为 `dgx-spark-128G` 适配：
 
 | 模型 | 引擎 | 模态 | 体积 | 说明 |
 | --- | --- | --- | --- | --- |
-| **DeepSeek-V4-Flash-0731** | vLLM（B12x 定制） | 纯文本 | 167 GB | NVFP4 量化 + DSpark 投机解码（5 token），支持对话 / 推理 / 工具调用 |
-| **DeepSeek-V4-Flash-0731-CRACK** | vLLM（B12x 定制） | 纯文本 | 167 GB | 同上模型的社区去对齐（abliterated）权重 |
+| **DeepSeek-V4-Flash-0731-CRACK** | vLLM（B12x 定制） | 纯文本 | 167 GB | DeepSeek-V4-Flash-0731 的社区去对齐（abliterated）权重，NVFP4 量化 + DSpark 投机解码（5 token） |
 | **GLM-5.3-Flash** | vLLM（EXL3 补丁镜像） | 多模态 | 164 GB | EXL3/TR3 4bpw + MTP-2 投机解码，850K 上下文、fp8 KV；**需 2 台 DGX Spark 组成 TP2 集群** |
 | **Qwen3.8-Flash-Next** | vLLM（PLE 补丁镜像） | 多模态 | 133 GB | NVFP4 量化 + MTP-3，600K 上下文（`PLE_FORCE_FP8=1` 必需） |
 | **Qwen3.8-Flash-Next-Uncensored** | vLLM（PLE 补丁镜像） | 多模态 | 124 GB | 去对齐版，PLE n-gram 表 FP8 量化，比 RadixArk 版小 47 GiB |

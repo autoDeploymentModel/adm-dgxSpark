@@ -16,7 +16,7 @@
 
 | # | 决策 | 结论与理由 |
 |---|---|---|
-| D1 | 传输层 | **RPC + SSE**。`POST /api/rpc/<cmd>` 把 38 个命令 1:1 机械迁移，前端 4 个视图（3.8k 行）零改动；事件用 SSE，浏览器原生 `EventSource` 自带重连，比 WebSocket 少一半代码。 |
+| D1 | 传输层 | **RPC + SSE**。`POST /api/rpc/<cmd>` 把 38 个命令 1:1 机械迁移（当前 40 个：新增 TensorFold 2 个，见 §6.2），前端 4 个视图（3.8k 行）零改动；事件用 SSE，浏览器原生 `EventSource` 自带重连，比 WebSocket 少一半代码。 |
 | D2 | 工程结构 | **三 crate workspace**：`adm-core`（业务）/ `adm-server`（HTTP）/ `adm-cli`（bin）。依赖方向单向 `cli → server → core`；core 不依赖 axum 与 clap，保证 CLI 能直接复用业务函数。 |
 | D3 | 监听与鉴权 | **默认 `0.0.0.0:7788`**；token 默认强制（首启自动生成），登录页粘贴一次换 HttpOnly cookie；`--host 127.0.0.1` 与 `--no-auth` 是显式退出口。 |
 | D4 | WebUI / 测试页地址 | **前端用 `location.hostname` 拼接**，不做同源反向代理。理由：`test.js` 只用 `iframe.src` 与 `load` 事件，从不访问 `contentWindow`，跨源 iframe 完全可用；而 ComfyUI / vLLM 内置 UI 大量使用绝对路径与 WebSocket，塞进 `/comfy/` 子路径必坏。前置条件：测试页服务改绑 `0.0.0.0`，模型服务本来就绑 `0.0.0.0`。 |
@@ -27,8 +27,8 @@
 ## 2. 硬性不变量（违反即返工）
 
 1. **数据目录不变**：Linux `~/.local/share/com.adm.be/`、Windows 可执行文件目录；`config.json`、`models/`、`logs/`、`hfd.sh` 位置全部原样。新增环境变量 `ADM_DATA_DIR` 可覆盖（与 `scripts/docker/` 已有约定一致）。
-2. **38 个命令名逐字不变**（Tauri `invoke("download_model")` → RPC `download_model`；`check_update` 已随自动更新检测一起移除）。
-3. **11 个事件名与 payload 结构不变**（§4.4 表格）。
+2. **既有 38 个命令名逐字不变**（Tauri `invoke("download_model")` → RPC `download_model`；`check_update` 已随自动更新检测一起移除）；当前共 40 个（新增 `tensorfold_setup_status` / `tensorfold_prepare`）。
+3. **既有 11 个事件名与 payload 结构不变**（§4.4 表格）；新增 `tensorfold-prepare`（当前 12 个）。
 4. **视图契约不变**：`export default { template, mount(root, params), unmount(), handleTauriEvent(type, payload) }`。
 5. **全局名字不变**：`window.__adm_invoke`、`window.__adm_listen`、`window.__adm_state`、`window.openUrl`、`window.ADM`。
 6. **业务逻辑不改**：docker / ssh / 下载 / DGX 部署 / ComfyUI 的函数体原样搬移，只允许改签名（§6.2）与事件出口（§6.3）。
@@ -49,11 +49,11 @@ crates/adm-core/
   src/lifecycle.rs              # cleanup_processes()（从 src-tauri/src/lib.rs 迁入）
   src/common/{config,error,ssh,ssh_pw,types}.rs
   src/common/utils/{docker_perm,download,log,logger,platform,proxy}.rs
-  src/pages/{index,model_list,settings,dgx_deploy,comfyui,test_ui,mod}.rs
+  src/pages/{index,model_list,settings,dgx_deploy,comfyui,tensorfold,test_ui,mod}.rs
 crates/adm-server/
   src/lib.rs                    # pub async fn serve(Opts) -> Result<(), AppError>
   src/router.rs                 # 路由装配（顺序见 §4.1）
-  src/rpc.rs                    # 38 命令分发表
+  src/rpc.rs                    # 40 命令分发表（含 TensorFold 2 个）
   src/events.rs                 # SSE hub + 512 条环形缓冲
   src/auth.rs                   # token / session / 限速 / Host-Origin 校验
   src/static_files.rs           # include_dir! + --web-dir
@@ -173,6 +173,7 @@ data: {"modelId":"m","percent":42,"speed":1048576}
 | `image-push-progress` | `ip`、`phase`、`percent`、`detail` |
 | `model-sync-progress` | `ip`、`phase`、`percent`、`detail` |
 | `dgx-zero-deploy` | `step`、`phase`、`detail` |
+| `tensorfold-prepare` | `model_id`、`step`（0..=5）、`phase`（start/skip/run/done/error）、`detail`、`percent`（可选） |
 | `sudo-permission-fixed` | `group`、`verified`、`needLogout` |
 | `model-log` | `model_id`、`line`、`source` |
 
@@ -310,6 +311,8 @@ pub async fn download_model(ctx: &Ctx, args: DownloadModelArgs) -> Result<(), Ap
 | `dgx_deploy_run` | `bAddr`、`bPort`、`bUser`、`bPass`、`aUser`、`aPass` |
 | `comfyui_setup_status` | `modelId`、`image`、`modelFiles: Vec<String>` |
 | `pull_comfyui_image` | `modelId`、`image` |
+| `tensorfold_setup_status` | `modelId` → `TensorfoldSetupStatus`（camelCase，定义见 `doc/deepseek-v41-flash-1214-dual-node-deploy-plan.md` §4.4.1） |
+| `tensorfold_prepare` | `modelId` → 执行幂等准备流水线 0..=5（镜像/主权重/Engram/资产/指纹），长任务 |
 | `start_test_ui` | `port?: u16`、`modelId?: String`、`vision?: bool` → **返回 `u16`（端口）**，不再返回 URL（见 D4） |
 
 \* `open_log_dir` 改为返回日志目录路径字符串（`Result<String, AppError>`），不再调用 `xdg-open`；`logout_current_user` 从注册表移除（调用返回 501，前端按钮删除）。
@@ -534,6 +537,7 @@ export function onAuthLost(cb)                 // 401 时回调（用于弹登�
 | P3 | ✅ 完成 | hwinfo 自实现；test_ui 并入主服务；pid/信号退出；`src-tauri/` 已删除 |
 | P4 | ✅ 完成 | CLI 全量子命令 + Bearer 鉴权 + `doctor`/`token`/`service` |
 | P5 | ✅ 完成 | CI 改 cargo 构建 + tar.gz（仅二进制）；AGENTS.md / README / doc/web-cli.md 重写 |
+| TensorFold 双机 | ✅ 完成（2026-12-16） | `engine=tensorfold` 落地 DeepSeek-V4.1-Flash-1214 双机 TP=2：设置双轨 RoCEv2、`dgx_deploy` 双轨扩展、`pages/tensorfold.rs` 准备/启停/看门狗、RPC 38→40、前端卡片+准备弹窗、`build-image.sh` 与静态资源；`cargo test --workspace`、`pnpm typecheck` 全绿；规格见 `doc/deepseek-v41-flash-1214-dual-node-deploy-plan.md` |
 
 P0 验证结果（Windows / debug 构建）：
 - `cargo check --workspace` 通过；`cargo test -p adm-core` 23 passed；`pnpm typecheck` 通过

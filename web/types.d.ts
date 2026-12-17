@@ -3,6 +3,39 @@
 
 export {};
 
+/** SSE 事件 tensorfold-prepare 的 payload（step: 0 预检、1 镜像、2 权重、3 Engram、4 资产、5 指纹） */
+export interface TensorfoldPreparePayload {
+  model_id: string;
+  step: number;
+  phase: "start" | "skip" | "run" | "done" | "error";
+  detail: string;
+  percent?: number;
+}
+
+/** RPC tensorfold_setup_status 的返回（字段全部 camelCase，见 doc 规格 §4.4.1） */
+export interface TensorfoldSetupStatus {
+  image: { name: string; local: boolean; worker: boolean };
+  weights: { localReady: boolean; workerReady: boolean; missing: string[] };
+  engram: { srcReady: boolean; packedR0: boolean; packedR1: boolean; revision: string };
+  assets: { ready: boolean; context: number; dir: string };
+  prepared: { ready: boolean; fingerprintMatch: boolean };
+  nodes: { configured: boolean; workerOk: boolean };
+  link: {
+    ok: boolean;
+    headAddr: string;
+    workerAddr: string;
+    headDev: string;
+    workerDev: string;
+    headRails: string[];
+    workerRails: string[];
+    gidIndex: number;
+    detail: string;
+  };
+  memory: { headAvailGib: number; workerAvailGib: number };
+  disk: { headFreeGib: number; workerFreeGib: number };
+  running: boolean;
+}
+
 declare global {
   interface Window {
     /** Tauri invoke（index.html 初始化时暴露给所有视图模块） */
@@ -24,6 +57,11 @@ declare global {
       partFiles: Record<string, any>;
       downloadingModels: Record<string, any>;
       modelList: any[];
+      preprocessUnused?: never;
+      /** TensorFold 每条目的 tensorfold_setup_status 缓存（model_id → status） */
+      tensorfoldStatus: Record<string, TensorfoldSetupStatus>;
+      /** tensorfold-prepare 事件最近一次状态（model_id → payload） */
+      tensorfoldPrepare?: Record<string, TensorfoldPreparePayload>;
       modelTypes: any[];
       currentTypeFilter: string;
       currentDeviceFilter: string;

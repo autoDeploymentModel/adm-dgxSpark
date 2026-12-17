@@ -611,7 +611,7 @@
     st.downloadingModels = st.downloadingModels || {};
 
     if (typeof listen === "function") {
-      var globalEvents = ["download-progress", "download-complete", "download-cancelled", "download-error", "model-pull-progress", "model-started", "model-stopped", "model-error", "image-push-progress", "model-sync-progress", "dgx-zero-deploy", "sudo-permission-fixed"];
+      var globalEvents = ["download-progress", "download-complete", "download-cancelled", "download-error", "model-pull-progress", "model-started", "model-stopped", "model-error", "image-push-progress", "model-sync-progress", "dgx-zero-deploy", "sudo-permission-fixed", "tensorfold-prepare"];
       globalEvents.forEach(function(ev) {
         listen(ev, function(event) {
           var p = event.payload || {};
