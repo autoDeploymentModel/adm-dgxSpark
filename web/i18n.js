@@ -505,6 +505,25 @@ const EN = {
   "已复制 API 地址": "API address copied",
   "镜像同步": "Image sync",
   "模型同步": "Model sync",
+  // ===== TensorFold 启动前检查 =====
+  "检测准备状态...": "Checking setup status...",
+  "获取双机准备状态失败，请稍后重试": "Failed to fetch dual-node setup status. Please try again later",
+  "启动前检查未通过": "Pre-start check failed",
+  "以下准备逻辑尚未完成，请先打开准备弹窗完成一键准备：": "The following setup steps are not complete. Open the setup dialog and run Prepare all first:",
+  "打开准备弹窗": "Open setup dialog",
+  "节点：未配置 2 台节点": "Nodes: 2 nodes not configured",
+  "请在设置页「DGX直连配置」填写 head 与 worker": "Configure head and worker in Settings → DGX Direct Connection",
+  "节点：worker SSH 不可达": "Nodes: worker SSH unreachable",
+  "请检查节点 IP / SSH 密钥或密码": "Check the node IP / SSH key or password",
+  "链路：双机直连不可用": "Link: dual-node direct link unavailable",
+  "未就绪": "Not ready",
+  "请先在本机执行 scripts/docker/dsv41-tensorfold/build-image.sh 构建镜像": "Run scripts/docker/dsv41-tensorfold/build-image.sh locally to build the image first",
+  "请在准备弹窗执行一键准备同步镜像到 worker": "Run Prepare all in the setup dialog to sync the image to the worker",
+  "请用卡片「下载」按钮下载主权重": "Use the card's Download button to download the main weights",
+  "请在准备弹窗执行一键准备同步主权重到 worker": "Run Prepare all in the setup dialog to sync the main weights to the worker",
+  "请在准备弹窗执行一键准备（下载并打包 Engram）": "Run Prepare all in the setup dialog (download and pack Engram)",
+  "请在准备弹窗执行一键准备（生成运行时资产）": "Run Prepare all in the setup dialog (generate runtime assets)",
+  "请在准备弹窗执行一键准备 / 重新准备": "Run Prepare all / Prepare again in the setup dialog",
 };
 
 let lang = "zh";

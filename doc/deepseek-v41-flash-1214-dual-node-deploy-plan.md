@@ -13,7 +13,7 @@
 
 | # | 决策 | 结论 |
 |---|---|---|
-| D1 | 入口 | **首页模型卡片**（`web/views/model_list.js`）：不新增底部 Tab / 路由 / 独立视图，不设 `hidden_in_list`；卡片加「准备」入口 + **准备弹窗**；未就绪点「启动」只弹弹窗 |
+| D1 | 入口 | **首页模型卡片**（`web/views/model_list.js`）：不新增底部 Tab / 路由 / 独立视图，不设 `hidden_in_list`；卡片不设「准备」按钮，准备入口为**准备弹窗**（由「启动」检查未通过时的提示弹窗打开）；未就绪点「启动」检测全部准备逻辑并弹对应提示弹窗 |
 | D2 | 镜像 | `scripts/docker/dsv41-tensorfold/build-image.sh` 克隆上游 pin commit **本地构建**（默认只落本机 Docker，不依赖 registry；`--tag` / `--base` / `--save` / `--push` 可选，§3.4）；worker 由 prepare 用 `docker save \| ssh docker load` 同步；启动只存在性预检不拉取 |
 | D3 | 双轨网络 | **默认双轨**：设置页「DGX直连配置」新增「双轨 RoCEv2」配置（`multi_node_args.dual_rail` 默认 `true`、`rail2_ip_a="192.168.178.11"`、`rail2_ip_b="192.168.178.12"`）；扩展 `dgx_deploy` 一键直连：主轨沿用 `192.168.177.11/12/24`，PCIe twin 第二网口配 `rail2_ip_a`/`rail2_ip_b`（同 /24），写进同一份 `/etc/netplan/40-cx7.yaml`（写前备份 `.adm-bak`，已部署单轨机器可幂等补配）；TensorFold 按上游 `rails()` + `probe_rails()` 自动取双轨，第二轨不可达/未配置 → WARN 并降级单轨，不阻断；`dual_rail=false` 时仅单轨 |
 | D4 | Engram 下载 | 复用 `hfd.sh` 基础设施（hf-mirror / 代理 / 续传）下到 `<data>/tensorfold/cache/engram-src-<rev8>/` |
@@ -280,9 +280,9 @@ docker run --rm --entrypoint tf-dsv41 "tensorfold-dsv41:dsv41-mul1-tp2-$HASH" --
 1. `engineLabel`：`tensorfold` → ` · TensorFold`。
 2. 状态缓存：`S().tensorfoldStatus[modelId]`；页面 `init()`（拿到模型清单后）对每个 `engine === "tensorfold"` 条目调用 `tensorfold_setup_status({ modelId })`（失败忽略）。`model-started` / `model-stopped` 后重拉 status。
 3. 卡片：
-   - 新增「准备」按钮（`data-tf-prep-btn="<modelId>"`）+ 状态文案 `准备 ✓` / `准备 未就绪`；点击打开准备弹窗。
+   - 不提供卡片「准备」按钮（删除原 `data-tf-prep-btn` / `准备 ✓` / `准备 未就绪` 按钮）；准备弹窗由「启动」检查未通过时的提示弹窗内「打开准备弹窗」进入。
    - 「下载」沿用现有 `handleDownload`（主权重通过清单 `model_download_files` 下载）。
-   - 「启动」：`engine=tensorfold` 且 `S().tensorfoldStatus[modelId]?.prepared?.ready !== true` 时**不调用 `start_model`**，打开准备弹窗并 toast `请先完成一键准备`；已就绪走现有 `handleStart`（清单 `vllmEnv` 已由现有逻辑透传）。
+   - 「启动」：点击时先调 `tensorfold_setup_status({ modelId })` **全量检测全部准备逻辑**（节点 `nodes.configured` / `nodes.workerOk`、链路 `link.ok`、镜像 `image.local && image.worker`、主权重 `weights.localReady && weights.workerReady`、Engram `engram.srcReady && packedR0 && packedR1`、资产 `assets.ready`、指纹 `prepared.ready`）：全部通过才走现有 `handleStart` 调 `start_model`（清单 `vllmEnv` 已由现有逻辑透传）；任一未通过**不调用 `start_model`**，弹出「启动前检查未通过」提示弹窗（列出各缺失项与对应操作提示，按钮「关闭」/「打开准备弹窗」）；状态拉取失败则 toast 提示并中止启动。
    - 运行中：保留「关闭模型」；`engine=tensorfold` **隐藏「查看模型」**（无 WebUI；测试走底部「测试」Tab）。
 4. 准备弹窗（复用 `modal-overlay` / `modal-box`，样式前缀 `tf-`；`mount` 注入、`unmount` 隐藏/清理）必须含：
    - 标题 `双机准备 · <model_id>` + 关闭按钮；
@@ -462,7 +462,7 @@ spawn tokio 任务（句柄 `AbortHandle` 存 `AppState.tensorfold_watchdog`）�
 
 **单测（`cargo test --workspace`）**：`parse_params`（默认值、每白名单 KEY 覆盖、非法值、未知 KEY、透传 KEY、白名单派生 env 冲突、重复 KEY）；`build_engine_env`（固定基线包含 §3.3 所列关键键、派生 env 随参数变化、`DRAFT_CHAIN` 随 `PARALLEL`、`ADAPT_BYPASS` 随 `EXPERT_TOPP`、vision env 仅 `VISION=1`、`extra_env` 解析与低优先级覆盖 WARN）；`prepared_fingerprint`（`CONTEXT/POOL_TOKENS/PARALLEL/DRAFTS/KV_SPLIT` 变化必变）；链路探测纯函数（`parse_route_get`、IPv4-mapped GID 匹配、`parse_rails` 同子网 + twin 配对去重、`parse_rail_info`、`twin_of`）；`dgx_deploy`（`netplan_yaml` 单/双网口且单网口与旧格式一致、`validate_rail2_ip` 各非法分支、`twin_of`、`parse_up_ifaces` 既有用例）；路由/权限拒绝不吞错。
 
-**前端**：`pnpm typecheck` 通过；设置页双轨开关/第二轨 IP 回填默认（旧配置缺失字段 → 勾选 + `192.168.178.11/12`）、保存后 `config.json` 含 `dual_rail/rail2_ip_a/rail2_ip_b`、取消勾选时输入框禁用；卡片「准备」徽标随 status 变化；未就绪点启动不发 `start_model`；弹窗步骤/进度随 `tensorfold-prepare` 更新；切页重进状态恢复；无新路由/导航（`git diff web/index.html` 仅事件转发行）。
+**前端**：`pnpm typecheck` 通过；设置页双轨开关/第二轨 IP 回填默认（旧配置缺失字段 → 勾选 + `192.168.178.11/12`）、保存后 `config.json` 含 `dual_rail/rail2_ip_a/rail2_ip_b`、取消勾选时输入框禁用；卡片无「准备」按钮；点「启动」时全量检测准备逻辑，未就绪不发 `start_model` 并弹缺失项提示弹窗（可打开准备弹窗）；弹窗步骤/进度随 `tensorfold-prepare` 更新；切页重进状态恢复；无新路由/导航（`git diff web/index.html` 仅事件转发行）。
 
 **实机（head + worker）**：先在 head 本地执行 `build-image.sh` 构建出 `tensorfold-dsv41:dsv41-mul1-tp2-<hash12>`（`tf.hash` 一致、`--help` 自检通过、不推 registry），prepare 步骤 1 识别本机已有镜像并仅向 worker `docker save/load` 同步（二跑 skip）；`dgx_deploy` 开启双轨后两台各出现主轨 + 第二轨 IP 且 `40-cx7.yaml` 含两个 ethernet 条目，重跑 step3 跳过；`dual_rail=false` 时只配主轨；已部署单轨机器重跑一键部署完成补配且失败能恢复备份；TensorFold prepare 首跑生成全部产物，二跑所有步骤 `skip`；start 顺序 worker→head、双轨 `NCCL_IB_HCA` 含 2 个 HCA（`link.headRails.len()==2`）、`/v1/models` 200、冒烟通过、`model-started` 事件含 `port`；不配/拔掉第二轨或 `dual_rail=false` 时 WARN 降级单轨仍可启动；stop 后本机/远端无 `adm-tensorfold-*` 容器且 `model-stopped` 发出；缺镜像 / 缺权重 / 端口占用 / 内存不足各场景报错符合 §6 且无残留容器；`cargo test --workspace` 全绿。
 

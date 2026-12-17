@@ -58,15 +58,15 @@ ADM-BE 是面向 **DGX Spark（GB10 / sm_121）** 的本地大模型部署工具
 
 ## 支持的模型
 
-模型清单来自远程 `https://adm.tuduoduo.top/b/model.json`（本地示例 `doc/model.json`）。当前线上 6 个条目，均为 `dgx-spark-128G` 适配：
+模型清单来自远程 `https://adm.tuduoduo.top/b/model.json`（本地示例 `doc/model.json`）。当前清单 6 个条目（模型列表显示 5 个），均为 `dgx-spark-128G` 适配：
 
 | 模型 | 引擎 | 模态 | 体积 | 说明 |
 | --- | --- | --- | --- | --- |
 | **DeepSeek-V4-Flash-0731-CRACK** | vLLM（B12x 定制） | 纯文本 | 167 GB | DeepSeek-V4-Flash-0731 的社区去对齐（abliterated）权重，NVFP4 量化 + DSpark 投机解码（5 token） |
-| **GLM-5.3-Flash** | vLLM（EXL3 补丁镜像） | 多模态 | 164 GB | EXL3/TR3 4bpw + MTP-2 投机解码，850K 上下文、fp8 KV；**需 2 台 DGX Spark 组成 TP2 集群** |
 | **Qwen3.8-Flash-Next** | vLLM（PLE 补丁镜像） | 多模态 | 133 GB | NVFP4 量化 + MTP-3，600K 上下文（`PLE_FORCE_FP8=1` 必需） |
 | **Qwen3.8-Flash-Next-Uncensored** | vLLM（PLE 补丁镜像） | 多模态 | 124 GB | 去对齐版，PLE n-gram 表 FP8 量化，比 RadixArk 版小 47 GiB |
 | **Ling-3.0-flash-VL-fp8** | **SGLang** | 多模态 | 124 GB | 124B 总参 / 5.5B 激活，262K 上下文；**需多机部署（2 节点）** |
+| **DeepSeek-V4.1-Flash-1214** | **TensorFold**（双机 TP=2） | 文本 / 多模态 | ≈198 GB 权重 + ≈189 GB Engram | EXL3 mul1 2.92bpw，1M 上下文 / 4 并发；**需 2 台 DGX Spark 并在 head 本地构建镜像** |
 | **MiniMax-H3-ComfyUI** | **ComfyUI** | 视频生成 | ≈67 GB | NVFP4-AWQ 编码器 + int8 剪枝 DiT（FL2VA / Ref2VA），原生音视频 768p/24fps + 立体声；在「视频生成」页准备与启动，不在模型列表显示 |
 
 对话类模型均支持工具调用与思维链，标注「多模态」的额外支持图像输入。参数随镜像走，不同架构（B12x MLA / NoPE-MLA / qwen3.5-moe 系）的内核与参数**不可跨架构照抄**，具体配方由清单内 `vllm_flags` / `vllm_env` 固定。
@@ -200,7 +200,7 @@ adm-dgxSpark version                             打印版本
 | --- | --- |
 | `model_download_files` | 统一下载清单：仓库条目 `org/name[/路径或通配]` 或完整文件 URL，**两者不可混用** |
 | `model_support_devices` | 支持的机型列表，空数组表示全机型可用 |
-| `engine` | `vllm`（缺省）/ `sglang` / `comfyui` |
+| `engine` | `vllm`（缺省）/ `sglang` / `comfyui` / `tensorfold`（双机 TP=2，只使用 `vllm_env` 与 `engine_image`） |
 | `engine_image` | 引擎镜像，为空回退 `vllm_image` |
 | `vllm_flags` / `vllm_env` / `vllm_extra_mounts` | 模型专属启动参数 / 环境变量 / 附加挂载，最后追加、优先级最高 |
 | `engine_command` / `engine_ready_patterns` / `engine_ready_probe` | 自定义容器入口 / 就绪关键字 / HTTP 就绪探针 |
