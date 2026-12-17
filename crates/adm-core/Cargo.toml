@@ -5,6 +5,8 @@ edition.workspace = true
 description = "ADM-BE core business logic (docker / ssh / model management)"
 license.workspace = true
 
+include = ["../../scripts/docker/dsv41-tensorfold/ref-bundle/SHA256SUMS", "../../scripts/docker/dsv41-tensorfold/ref-bundle/.keep"]
+
 [dependencies]
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }

@@ -36,20 +36,8 @@ const ENGRAM_SHARDS: [(&str, u64); 2] = [
 /// 校验不符时清理损坏分片后自动重下一次。
 const ENGRAM_FETCH_MAX_ATTEMPTS: u32 = 2;
 const ENGINE_LABEL_FIXED: &str = "ashhart/TensorFold@83b5b7f18657";
-const REF_TF_REPO: &str = "https://github.com/ashhart/TensorFold.git";
 const REF_TF_REV: &str = "c4646171139ee8a3c38103eaa1699dad226ec12b";
-const REF_RECIPE_REPO: &str = "https://github.com/jayleaton/deepseek-v41-tensorfold-spark.git";
 const REF_RECIPE_REV: &str = "c2ff5c723979b258dd40dbbc8177d19b2911ee45";
-const REF_PATCHES_REV: &str = "391d677b300d9b53e64f4265a261c0b329ea58e0";
-const REF_PATCH_FILES: [&str; 3] = [
-    "0001-spark-stack-060.patch",
-    "0002-deepseek-v41-family.patch",
-    "0003-dsv41-literal-added-tokens.patch",
-];
-/// 未配置设置页代理且 GitHub 直连不可达时的加速前缀候选（与 h3 构建脚本同源）。
-const GITHUB_ACCEL_PREFIXES: [&str; 2] = ["https://ghfast.top/", "https://gh-proxy.com/"];
-/// git 仓库可达性探测超时（同 h3 构建脚本的 curl -m 8）。
-const GIT_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const VISION_PORT: u16 = 18950;
 const WAIT_TIMEOUT: Duration = Duration::from_secs(2400);
 const VISION_WAIT: Duration = Duration::from_secs(300);
@@ -2504,146 +2492,6 @@ async fn local_uid_gid() -> Result<String, AppError> {
     }
 }
 
-async fn git_exec(
-    proxy: &str,
-    args: &[String],
-    timeout: Duration,
-) -> Result<(bool, String, String), AppError> {
-    let mut c = tokio::process::Command::new("git");
-    c.args(args);
-    // 无 TTY 时禁止 git 交互式等待凭据，避免不可达仓库挂起
-    c.env("GIT_TERMINAL_PROMPT", "0");
-    crate::common::utils::proxy::apply_subprocess_proxy(&mut c, proxy);
-    run_cmd_timeout(&mut c, timeout).await
-}
-
-fn github_mirror_urls(repo_url: &str) -> Vec<String> {
-    GITHUB_ACCEL_PREFIXES
-        .iter()
-        .map(|prefix| format!("{}{}", prefix, repo_url))
-        .collect()
-}
-
-/// `git ls-remote` 短超时探测仓库地址是否可达（与后续 fetch 使用同一代理 env）。
-async fn git_repo_reachable(proxy: &str, url: &str) -> bool {
-    let mut c = tokio::process::Command::new("git");
-    c.args(["ls-remote", "--quiet", url, "HEAD"]);
-    c.env("GIT_TERMINAL_PROMPT", "0");
-    crate::common::utils::proxy::apply_subprocess_proxy(&mut c, proxy);
-    matches!(
-        run_cmd_timeout(&mut c, GIT_PROBE_TIMEOUT).await,
-        Ok((true, _, _))
-    )
-}
-
-/// 解析 git 拉取源顺序：
-/// - 设置页配置了代理 → 仅源站（git 走代理 env）；
-/// - 未配置代理 → 先 8s 探测 GitHub 直连，可达即用；不可达则并发探测加速器，
-///   按候选顺序返回可达者；全不可达报错并提示配置代理。
-async fn git_source_candidates(
-    ctx: &Arc<Ctx>,
-    model_id: &str,
-    proxy: &str,
-    repo_url: &str,
-    label: &str,
-) -> Result<Vec<String>, AppError> {
-    if !proxy.is_empty() {
-        return Ok(vec![repo_url.to_string()]);
-    }
-    if git_repo_reachable(proxy, repo_url).await {
-        return Ok(vec![repo_url.to_string()]);
-    }
-    let mirrors = github_mirror_urls(repo_url);
-    let probes = mirrors.iter().map(|u| git_repo_reachable(proxy, u));
-    let results = futures_util::future::join_all(probes).await;
-    let reachable: Vec<String> = mirrors
-        .into_iter()
-        .zip(results)
-        .filter_map(|(u, ok)| ok.then_some(u))
-        .collect();
-    if reachable.is_empty() {
-        let accels = GITHUB_ACCEL_PREFIXES.join(" / ");
-        tf_log(
-            ctx,
-            model_id,
-            "WARN",
-            &format!(
-                "{} 的 GitHub 直连与加速器（{}）均不可达，请在「设置 → 代理」配置代理后重试",
-                label, accels
-            ),
-        );
-        bail!(
-            "拉取{}失败：GitHub 直连与加速器（{}）均不可达，请在「设置 → 代理」配置代理后重试: {}",
-            label,
-            accels,
-            repo_url
-        );
-    }
-    tf_log(
-        ctx,
-        model_id,
-        "INFO",
-        &format!(
-            "GitHub 直连不可达，{} 自动改用加速源: {}",
-            label,
-            reachable.join(", ")
-        ),
-    );
-    Ok(reachable)
-}
-
-/// 按候选源依次 `git fetch` 指定 rev；失败自动切换下一个可达源。
-async fn git_fetch_repo(
-    ctx: &Arc<Ctx>,
-    model_id: &str,
-    proxy: &str,
-    repo_dir: &str,
-    sources: &[String],
-    rev: &str,
-    no_tags: bool,
-    label: &str,
-) -> Result<(bool, String, String), AppError> {
-    let mut last_out = String::new();
-    let mut last_err = String::new();
-    for (i, src) in sources.iter().enumerate() {
-        if i > 0 {
-            tf_log(
-                ctx,
-                model_id,
-                "WARN",
-                &format!(
-                    "{} 从 {} 拉取失败，切换备用源 {} 重试",
-                    label,
-                    sources[i - 1],
-                    src
-                ),
-            );
-        }
-        let mut args: Vec<String> = vec![
-            "-C".into(),
-            repo_dir.into(),
-            "fetch".into(),
-            "-q".into(),
-        ];
-        if no_tags {
-            args.push("--no-tags".into());
-        }
-        args.extend(["--depth".into(), "1".into(), src.clone(), rev.to_string()]);
-        let (ok, out, err) = git_exec(proxy, &args, Duration::from_secs(600)).await?;
-        if ok {
-            return Ok((true, out, err));
-        }
-        last_out = out;
-        last_err = err;
-    }
-    Ok((false, last_out, last_err))
-}
-
-async fn tar_exec(args: &[String], timeout: Duration) -> Result<(bool, String, String), AppError> {
-    let mut c = tokio::process::Command::new("tar");
-    c.args(args);
-    run_cmd_timeout(&mut c, timeout).await
-}
 
 fn svec(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| s.to_string()).collect()
@@ -3476,328 +3324,116 @@ async fn prepare_step3_engram(
     Ok(())
 }
 
-async fn ensure_tf_ref_tree(
-    layout: &TensorfoldLayout,
-    ctx: &Arc<Ctx>,
-    model_id: &str,
-) -> Result<PathBuf, AppError> {
-    let final_dir = layout.tf_ref_dir();
-    let marker = final_dir.join("src/tensorfold/families/deepseek_v41/cuda/rope.py");
-    if marker.is_file() {
-        return Ok(final_dir);
+
+// ===== 资产脚本与参考树（二进制内嵌，不走网络下载）=====
+
+/// 内嵌参考树/工具落盘：`<data>/tensorfold/refs/{tf-<rev8>,tools-<rev8>}`。
+/// 来源 `tensorfold_ref_bundle::REF_BUNDLE_FILES`（TensorFold c464617 + recipe 391d 三个补丁 +
+/// triton_fill/dsv41_rope_tables/dsv41_triton_options），已用 SHA256SUMS 校验。
+/// 取代旧流程对 GitHub 的 git fetch（国内网络下会卡死并触发补丁应用失败）。
+/// 内嵌参考树/工具落盘：<data>/tensorfold/refs/{tf-<rev8>,tools-<rev8>}。
+/// 来源 tensorfold_ref_bundle::REF_BUNDLE_FILES（TensorFold c464617 + recipe 391d 三个补丁 + 资产脚本工具），
+/// 经 SHA256SUMS 逐条校验；取代旧流程对 GitHub 的 git fetch。
+fn materialize_ref_bundle(layout: &TensorfoldLayout, ctx: &Arc<Ctx>, model_id: &str) -> Result<PathBuf, AppError> {
+    let tf_dir = layout.tf_ref_dir();
+    let tools_dir = layout.tools_ref_dir();
+    let marker = tf_dir.join("src/tensorfold/families/deepseek_v41/cuda/rope.py");
+    let tools_ok = tools_dir.join("triton_fill.py").is_file()
+        && tools_dir.join("dsv41_rope_tables.py").is_file()
+        && tools_dir.join("dsv41_triton_options.json").is_file();
+    if marker.is_file() && tools_ok {
+        return Ok(tf_dir);
     }
-    std::fs::create_dir_all(&layout.refs_dir)?;
-    let tmp = layout.refs_dir.join(format!("tf-{}.tmp", &REF_TF_REV[..8]));
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp)?;
-    let proxy = crate::common::utils::proxy::proxy_url(ctx).await;
-    if !proxy.is_empty() {
-        tf_log(
-            ctx,
-            model_id,
-            "INFO",
-            &format!(
-                "拉取参考树 git 自动走设置页代理: {}",
-                crate::common::utils::proxy::redact_proxy(&proxy)
-            ),
-        );
-    }
+    let checked = materialize_ref_bundle_files(layout)?;
     tf_log(
         ctx,
         model_id,
         "INFO",
         &format!(
-            "拉取 TensorFold 参考树 {} @ {} → {}",
-            REF_TF_REPO,
-            &REF_TF_REV[..8],
-            final_dir.display()
+            "已从内嵌参考树落地 {} / {}（{} 个文件校验通过，无需网络）",
+            tf_dir.display(),
+            tools_dir.display(),
+            checked
         ),
     );
-    let tmp_s = tmp.to_string_lossy().to_string();
-    let cleanup = |tmp: &Path| {
-        let _ = std::fs::remove_dir_all(tmp);
-    };
-    let (ok, out, err) = git_exec(&proxy, &svec(&["init", "-q", &tmp_s]), Duration::from_secs(30)).await?;
-    if !ok {
-        cleanup(&tmp);
-        bail!("git init 失败: {} {}", out, err);
-    }
-    if let Err(e) = git_exec(
-        &proxy,
-        &svec(&["-C", &tmp_s, "-c", "core.autocrlf=false", "remote", "add", "origin", REF_TF_REPO]),
-        Duration::from_secs(30),
-    )
-    .await
-    {
-        cleanup(&tmp);
-        return Err(e);
-    }
-    let tf_sources = match git_source_candidates(ctx, model_id, &proxy, REF_TF_REPO, "TensorFold 参考树").await {
-        Ok(s) => s,
-        Err(e) => {
-            cleanup(&tmp);
-            return Err(e);
-        }
-    };
-    let (ok, out, err) = git_fetch_repo(
-        ctx,
-        model_id,
-        &proxy,
-        &tmp_s,
-        &tf_sources,
-        REF_TF_REV,
-        false,
-        "TensorFold 参考树",
-    )
-    .await?;
-    if !ok {
-        cleanup(&tmp);
-        bail!(
-            "拉取 TensorFold 参考树失败（请检查网络/代理设置）: {}",
-            truncate_lines(&format!("{}\n{}", out, err), 5)
-        );
-    }
-    for args in [
-        vec!["-C", &tmp_s, "-c", "core.autocrlf=false", "checkout", "-q", "--detach", "FETCH_HEAD"],
-    ] {
-        let args_s = args.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let (ok, out, err) = git_exec(&proxy, &args_s, Duration::from_secs(300)).await?;
-        if !ok {
-            cleanup(&tmp);
-            bail!("检出 TensorFold 参考树失败: {}", truncate_lines(&format!("{}\n{}", out, err), 5));
-        }
-    }
-    // 拉取 recipe 仓库里的 3 个参考补丁并应用
-    let rec = tmp.join(".rec");
-    std::fs::create_dir_all(&rec)?;
-    let rec_s = rec.to_string_lossy().to_string();
-    let (ok, _, _) = git_exec(&proxy, &svec(&["init", "-q", &rec_s]), Duration::from_secs(30)).await?;
-    if ok {
-        let rec_sources = match git_source_candidates(ctx, model_id, &proxy, REF_RECIPE_REPO, "参考补丁仓库").await {
-            Ok(s) => s,
-            Err(e) => {
-                cleanup(&tmp);
-                return Err(e);
-            }
-        };
-        let (ok, out, err) = git_fetch_repo(
-            ctx,
-            model_id,
-            &proxy,
-            &rec_s,
-            &rec_sources,
-            REF_PATCHES_REV,
-            true,
-            "参考补丁仓库",
-        )
-        .await?;
-        if !ok {
-            cleanup(&tmp);
-            bail!(
-                "拉取参考补丁仓库失败（请检查网络/代理设置）: {}",
-                truncate_lines(&format!("{}\n{}", out, err), 5)
-            );
-        }
-    }
-    let patches_dir = tmp.join(".patches");
-    std::fs::create_dir_all(&patches_dir)?;
-    let tar_path = tmp.join(".patches.tar");
-    let (ok, out, err) = git_exec(
-        &proxy,
-        &svec(&[
-            "-C",
-            &rec_s,
-            "archive",
-            "--format=tar",
-            "-o",
-            &tar_path.to_string_lossy(),
-            REF_PATCHES_REV,
-            "patches",
-        ]),
-        Duration::from_secs(120),
-    )
-    .await?;
-    if !ok {
-        cleanup(&tmp);
-        bail!(
-            "导出参考补丁失败: {}",
-            truncate_lines(&format!("{}\n{}", out, err), 5)
-        );
-    }
-    let (tok, tout, terr) = tar_exec(
-        &svec(&["-xf", &tar_path.to_string_lossy(), "-C", &patches_dir.to_string_lossy()]),
-        Duration::from_secs(120),
-    )
-    .await?;
-    if !tok {
-        cleanup(&tmp);
-        bail!("解压参考补丁失败: {} {}", tout, terr);
-    }
-    for p in REF_PATCH_FILES {
-        let patch_path = patches_dir.join("patches").join(p);
-        let (ok, out, err) = git_exec(
-            &proxy,
-            &svec(&[
-                "-C",
-                &tmp_s,
-                "-c",
-                "core.autocrlf=false",
-                "apply",
-                "--whitespace=nowarn",
-                &patch_path.to_string_lossy(),
-            ]),
-            Duration::from_secs(120),
-        )
-        .await?;
-        if !ok {
-            cleanup(&tmp);
-            bail!(
-                "应用参考补丁 {} 失败: {}",
-                p,
-                truncate_lines(&format!("{}\n{}", out, err), 5)
-            );
-        }
-    }
-    let _ = std::fs::remove_dir_all(&rec);
-    let _ = std::fs::remove_dir_all(&patches_dir);
-    let _ = std::fs::remove_file(&tar_path);
-    if !marker.is_file() {
-        cleanup(&tmp);
-        bail!(
-            "TensorFold 参考树缺少 {}（补丁应用异常？）",
-            marker.display()
-        );
-    }
-    let _ = std::fs::remove_dir_all(&final_dir);
-    std::fs::rename(&tmp, &final_dir)
-        .map_err(|e| AppError::msg(format!("重命名参考树目录失败: {}", e)))?;
-    Ok(final_dir)
+    Ok(tf_dir)
 }
 
-async fn ensure_tools_ref_tree(
-    layout: &TensorfoldLayout,
-    ctx: &Arc<Ctx>,
-    model_id: &str,
-) -> Result<PathBuf, AppError> {
-    let final_dir = layout.tools_ref_dir();
-    let ok_markers = final_dir.join("triton_fill.py").is_file()
-        && final_dir.join("dsv41_rope_tables.py").is_file()
-        && final_dir.join("dsv41_triton_options.json").is_file();
-    if ok_markers {
-        return Ok(final_dir);
-    }
+/// 内嵌参考树/工具直接落盘（纯文件操作，无 Ctx 可用时也不写日志；供测试与 prepare 调用）。
+fn materialize_ref_bundle_files(layout: &TensorfoldLayout) -> Result<usize, AppError> {
+    let tf_dir = layout.tf_ref_dir();
+    let tools_dir = layout.tools_ref_dir();
     std::fs::create_dir_all(&layout.refs_dir)?;
-    let tmp = layout.refs_dir.join(format!("tools-{}.tmp", &REF_RECIPE_REV[..8]));
+    let tmp = layout.refs_dir.join("bundle.extract.tmp");
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
-    let proxy = crate::common::utils::proxy::proxy_url(ctx).await;
-    if !proxy.is_empty() {
-        tf_log(
-            ctx,
-            model_id,
-            "INFO",
-            &format!(
-                "拉取资产脚本 git 自动走设置页代理: {}",
-                crate::common::utils::proxy::redact_proxy(&proxy)
-            ),
-        );
-    }
-    tf_log(
-        ctx,
-        model_id,
-        "INFO",
-        &format!(
-            "拉取 Triton/RoPE 资产生成脚本 {} @ {} → {}",
-            REF_RECIPE_REPO,
-            &REF_RECIPE_REV[..8],
-            final_dir.display()
-        ),
-    );
-    let gitrec = tmp.join(".gitrec");
-    std::fs::create_dir_all(&gitrec)?;
-    let gitrec_s = gitrec.to_string_lossy().to_string();
-    let fail_cleanup = |tmp: &Path| {
-        let _ = std::fs::remove_dir_all(tmp);
-    };
-    let (ok, out, err) = git_exec(&proxy, &svec(&["init", "-q", &gitrec_s]), Duration::from_secs(30)).await?;
-    if !ok {
-        fail_cleanup(&tmp);
-        bail!("git init 失败: {} {}", out, err);
-    }
-    let tools_sources = match git_source_candidates(ctx, model_id, &proxy, REF_RECIPE_REPO, "资产脚本仓库").await {
-        Ok(s) => s,
-        Err(e) => {
-            fail_cleanup(&tmp);
-            return Err(e);
+    for (rel, bytes) in crate::pages::tensorfold_ref_bundle::REF_BUNDLE_FILES {
+        let path = tmp.join(rel);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
         }
-    };
-    let (ok, out, err) = git_fetch_repo(
-        ctx,
-        model_id,
-        &proxy,
-        &gitrec_s,
-        &tools_sources,
-        REF_RECIPE_REV,
-        true,
-        "资产脚本仓库",
-    )
-    .await?;
-    if !ok {
-        fail_cleanup(&tmp);
-        bail!(
-            "拉取资产脚本仓库失败（请检查网络/代理设置）: {}",
-            truncate_lines(&format!("{}\n{}", out, err), 5)
-        );
+        std::fs::write(&path, bytes)?;
     }
-    let tar_path = tmp.join("tools.tar");
-    let (ok, out, err) = git_exec(
-        &proxy,
-        &svec(&[
-            "-C",
-            &gitrec_s,
-            "archive",
-            "--format=tar",
-            "-o",
-            &tar_path.to_string_lossy(),
-            REF_RECIPE_REV,
-            "engine/zig/tools/zig",
-        ]),
-        Duration::from_secs(120),
-    )
-    .await?;
-    if !ok {
-        fail_cleanup(&tmp);
-        bail!(
-            "导出资产脚本失败: {}",
-            truncate_lines(&format!("{}\n{}", out, err), 5)
-        );
+    let sums = std::fs::read_to_string(tmp.join("SHA256SUMS"))
+        .map_err(|e| AppError::msg(format!("内嵌参考树缺少 SHA256SUMS 清单: {}", e)))?;
+    let mut checked = 0usize;
+    for line in sums.lines() {
+        let mut it = line.split_whitespace();
+        let (Some(want), Some(rel)) = (it.next(), it.next()) else { continue };
+        let data = std::fs::read(tmp.join(rel))
+            .map_err(|e| AppError::msg(format!("内嵌参考树缺少 {}: {}", rel, e)))?;
+        let got = hex64(&Sha256::digest(&data));
+        if got != want {
+            let _ = std::fs::remove_dir_all(&tmp);
+            bail!("内嵌参考树校验失败: {}（期望 {}，实际 {}）", rel, want, got);
+        }
+        checked += 1;
     }
-    let (tok, tout, terr) = tar_exec(
-        &svec(&[
-            "-x",
-            "--strip-components=4",
-            "-f",
-            &tar_path.to_string_lossy(),
-            "-C",
-            &tmp.to_string_lossy(),
-        ]),
-        Duration::from_secs(120),
-    )
-    .await?;
-    if !tok {
-        fail_cleanup(&tmp);
-        bail!("解压资产脚本失败: {} {}", tout, terr);
+    if checked == 0 {
+        let _ = std::fs::remove_dir_all(&tmp);
+        bail!("内嵌参考树校验失败: SHA256SUMS 为空");
     }
-    let _ = std::fs::remove_dir_all(&gitrec);
-    let _ = std::fs::remove_file(&tar_path);
-    if !tmp.join("triton_fill.py").is_file() || !tmp.join("dsv41_rope_tables.py").is_file() {
-        fail_cleanup(&tmp);
-        bail!("资产脚本树缺少 triton_fill.py / dsv41_rope_tables.py（上游 recipe 结构变化？）");
+    let extracted_ref = tmp.join("ref");
+    let extracted_tools = tmp.join("tools");
+    if !extracted_ref.join("src/tensorfold/families/deepseek_v41/cuda/rope.py").is_file() {
+        let _ = std::fs::remove_dir_all(&tmp);
+        bail!("内嵌参考树不完整: 缺少 src/tensorfold/families/deepseek_v41/cuda/rope.py");
     }
-    let _ = std::fs::remove_dir_all(&final_dir);
-    std::fs::rename(&tmp, &final_dir)
-        .map_err(|e| AppError::msg(format!("重命名资产脚本目录失败: {}", e)))?;
-    Ok(final_dir)
+    if !extracted_tools.join("triton_fill.py").is_file() {
+        let _ = std::fs::remove_dir_all(&tmp);
+        bail!("内嵌工具不完整: 缺少 tools/triton_fill.py");
+    }
+    let _ = std::fs::remove_dir_all(&tf_dir);
+    std::fs::create_dir_all(&tf_dir)?;
+    copy_dir_all(&extracted_ref, &tf_dir)?;
+    let _ = std::fs::remove_dir_all(&tools_dir);
+    std::fs::create_dir_all(&tools_dir)?;
+    copy_dir_all(&extracted_tools, &tools_dir)?;
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(checked)
+}
+
+fn hex64(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push_str(&format!("{:02x}", b));
+    }
+    s
+}
+
+fn copy_dir_all(src: &Path, dst: &Path) -> Result<(), AppError> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let ty = entry.file_type()?;
+        let to = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_all(&entry.path(), &to)?;
+        } else {
+            std::fs::copy(entry.path(), &to)?;
+        }
+    }
+    Ok(())
 }
 
 async fn prepare_step4_assets(
@@ -3814,8 +3450,8 @@ async fn prepare_step4_assets(
     let uid_gid = local_uid_gid().await?;
     std::fs::create_dir_all(&layout.assets_dir)?;
     std::fs::create_dir_all(layout.assets_dir.join("aot"))?;
-    let tf_ref = ensure_tf_ref_tree(layout, ctx, model_id).await?;
-    let tools_ref = ensure_tools_ref_tree(layout, ctx, model_id).await?;
+    let tf_ref = materialize_ref_bundle(layout, ctx, model_id)?;
+    let tools_ref = layout.tools_ref_dir();
     let model_dir_s = layout.model_dir.to_string_lossy().to_string();
     let assets_s = layout.assets_dir.to_string_lossy().to_string();
     let tf_ref_s = tf_ref.to_string_lossy().to_string();
@@ -6083,15 +5719,32 @@ mod tests {
     }
 
     #[test]
-    fn github_mirror_urls_prefix_order() {
-        let urls = github_mirror_urls("https://github.com/ashhart/TensorFold.git");
-        assert_eq!(
-            urls,
-            vec![
-                "https://ghfast.top/https://github.com/ashhart/TensorFold.git",
-                "https://gh-proxy.com/https://github.com/ashhart/TensorFold.git",
-            ]
-        );
+    fn ref_bundle_materializes_without_network() {
+        let dir = unique_test_dir("bundle");
+        let layout = TensorfoldLayout::new(&dir, "test-model", 4096);
+        let n = materialize_ref_bundle_files(&layout).unwrap();
+        assert_eq!(n + 1, crate::pages::tensorfold_ref_bundle::REF_BUNDLE_FILES.len());
+        assert!(layout.tf_ref_dir().join("src/tensorfold/families/deepseek_v41/cuda/rope.py").is_file());
+        assert!(layout.tools_ref_dir().join("triton_fill.py").is_file());
+        assert!(layout.tools_ref_dir().join("dsv41_triton_options.json").is_file());
+        assert!(!layout.refs_dir.join("bundle.extract.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ref_bundle_manifest_matches_files() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../scripts/docker/dsv41-tensorfold/ref-bundle");
+        let sums = std::fs::read_to_string(root.join("SHA256SUMS")).unwrap();
+        let mut count = 0usize;
+        for line in sums.lines() {
+            let mut it = line.split_whitespace();
+            let (Some(want), Some(rel)) = (it.next(), it.next()) else { continue };
+            let data = std::fs::read(root.join(rel)).unwrap_or_else(|e| panic!("{}: {}", rel, e));
+            assert_eq!(hex64(&Sha256::digest(&data)), want, "{}", rel);
+            count += 1;
+        }
+        assert_eq!(count + 1, crate::pages::tensorfold_ref_bundle::REF_BUNDLE_FILES.len());
     }
 
     #[test]

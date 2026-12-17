@@ -336,7 +336,7 @@ const EN = {
   "代理": "Proxy",
   "本地代理": "Local Proxy",
   "代理地址": "Proxy URL",
-  "模型文件下载、TensorFold 参考树等外部下载自动走该代理，填写后保存即生效；留空 = 直连（GitHub 拉取自动尝试国内加速源）。仅支持 HTTP(S) 代理地址": "Model downloads, TensorFold reference tree fetches and other external downloads go through this proxy and take effect on save; empty = direct connection (GitHub fetches automatically fall back to domestic accelerators). HTTP(S) proxy URLs only",
+  "模型文件下载等外部下载自动走该代理，填写后保存即生效；留空 = 直连。仅支持 HTTP(S) 代理地址": "Model downloads and other external downloads go through this proxy and take effect on save; empty = direct connection. HTTP(S) proxy URLs only",
   "Docker 镜像拉取": "Docker Image Pull",
   "Docker 镜像由 Docker 守护进程下载，需把代理写入 daemon.json 的 proxies 配置并重启 Docker 服务后生效（镜像拉取期间不要关闭代理软件）": "Images are pulled by the Docker daemon; write the proxy into daemon.json proxies and restart Docker to apply (keep your proxy software running while pulling)",
   "当前 daemon 代理: ": "Current daemon proxy: ",
