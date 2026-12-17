@@ -760,6 +760,8 @@ function getFilteredModelList() {
 
 async function populateDeviceFilter() {
   var select = document.getElementById("device-select");
+  // 切页时异步 init 可能晚于 unmount 完成：视图已卸载则静默返回
+  if (!select) return;
   select.innerHTML = "";
 
   // 从远端模型配置收集机型集合（保持出现顺序去重），保证新机型接入后自动出现

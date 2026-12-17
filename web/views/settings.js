@@ -648,9 +648,17 @@ async function startZdDeploy() {
     const res = String((await invoke()("dgx_deploy_run", {
       bAddr: bAddr, bPort: bPort, bUser: bUser, bPass: bPass, aUser: aUser, aPass: aPass
     })) || "");
-    // 成功兜底：部署期间用户可能已切页，此时 dgx-zero-deploy 事件不再转发到本视图，
-    // 由 promise resolve 补做按钮复位；仅在本次真的改了 docker 组（LOGOUT_HINT）时才提示注销
+    // 成功兜底：部署期间用户可能已切页，或重启 NetworkManager 导致 SSE 短暂断开漏收事件，
+    // 以 RPC 成功返回为准补齐步骤/状态，避免界面停在「部署中 / 固定 IP 配置」
     setZdRunning(false);
+    if (res.indexOf("DEPLOY_DONE") >= 0) {
+      zdStepStates = ZD_STEPS.map(function () { return { status: "done" }; });
+      renderZdSteps();
+      const statusEl = document.getElementById("zd-status");
+      if (statusEl) statusEl.textContent = _t("✔ 部署完成！多机互联节点表已就绪，可直接使用");
+      if (zdLogText.indexOf("全部完成") < 0) zdLog(_t("==== 全部完成 ===="));
+      refreshMnNodesFromSettings();
+    }
     if (res.indexOf("LOGOUT_HINT") >= 0) showLogoutPrompt();
   } catch (e) {
     // 失败细节已由 dgx-zero-deploy error 事件进入日志/步骤条；此处兜底弹提示

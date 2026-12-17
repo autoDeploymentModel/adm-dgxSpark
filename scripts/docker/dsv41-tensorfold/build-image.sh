@@ -45,6 +45,16 @@ DO_PUSH=0
 
 die() { printf '[build-image] ERROR: %s\n' "$*" >&2; exit 1; }
 log() { printf '[build-image] %s\n' "$*"; }
+validate_proxy_url() {
+  local name="$1" val="$2"
+  case "$val" in
+    http://*|https://*|socks5://*|socks5h://*) ;;
+    *) die "代理环境变量 $name=$val 格式非法：必须带协议，例如 http://127.0.0.1:7890" ;;
+  esac
+  case "${val#*://}" in
+    ""|*"://"*) die "代理环境变量 $name=$val 格式非法（主机与端口之间不要写 '//'，端口应写成 :<端口>，例如 http://127.0.0.1:1080）" ;;
+  esac
+}
 usage() {
   cat <<'EOF'
 用法: ./scripts/docker/dsv41-tensorfold/build-image.sh [选项]
@@ -135,7 +145,13 @@ BUILD_ARGS=(
 PROXY_ARGS=()
 for pv in HTTP_PROXY HTTPS_PROXY FTP_PROXY NO_PROXY ALL_PROXY http_proxy https_proxy ftp_proxy no_proxy all_proxy; do
   val="${!pv:-}"
-  [ -z "$val" ] || { BUILD_ARGS+=(--build-arg "$pv=$val"); PROXY_ARGS+=("$pv"); }
+  [ -z "$val" ] || {
+    case "$pv" in
+      [Nn][Oo]_[Pp][Rr][Oo][Xx][Yy]) ;;
+      *) validate_proxy_url "$pv" "$val" ;;
+    esac
+    BUILD_ARGS+=(--build-arg "$pv=$val"); PROXY_ARGS+=("$pv");
+  }
 done
 NETWORK_ARGS=()
 [ -z "$BUILD_NETWORK" ] || NETWORK_ARGS+=(--network "$BUILD_NETWORK")
