@@ -634,18 +634,19 @@ async fn hfd_download_repos(
                 if includes.is_empty() { "，整仓" } else { "" }
             ),
         );
-        match hfd_download_one(app, model_id, repo, includes, &script, &model_dir, &endpoint, &proxy, &cancel_flag, None).await? {
-            HfdOutcome::Cancelled => return Ok(()),
-            HfdOutcome::Exited(st) => {
-                if !st.success() {
-                    return Err(AppError::msg(format!(
-                        "hfd.sh 下载失败（仓库 {}，退出码 {:?}），详见模型日志",
-                        repo,
-                        st.code()
-                    )));
-                }
-            }
-        }
+        hfd_run_with_resume(
+            app,
+            model_id,
+            repo,
+            includes,
+            &script,
+            &model_dir,
+            &endpoint,
+            &proxy,
+            &cancel_flag,
+            None,
+        )
+        .await?;
     }
 
     finish_model_download(app, model_id, &model_dir, vllm_image).await;
@@ -685,24 +686,19 @@ pub(crate) async fn hfd_fetch_repo_to(
             dest_dir.display()
         ),
     );
-    match hfd_download_one(
-        app, model_id, repo, includes, &script, dest_dir, &endpoint, &proxy, &cancel, revision,
+    hfd_run_with_resume(
+        app,
+        model_id,
+        repo,
+        includes,
+        &script,
+        dest_dir,
+        &endpoint,
+        &proxy,
+        &cancel,
+        revision,
     )
-    .await?
-    {
-        HfdOutcome::Cancelled => bail!("hfd 下载被取消"),
-        HfdOutcome::Exited(st) => {
-            if st.success() {
-                Ok(())
-            } else {
-                Err(AppError::msg(format!(
-                    "hfd.sh 下载失败（仓库 {}，退出码 {:?}），详见模型日志",
-                    repo,
-                    st.code()
-                )))
-            }
-        }
-    }
+    .await
 }
 
 /// 单个仓库的 hfd 执行结果
@@ -711,6 +707,108 @@ enum HfdOutcome {
     Exited(std::process::ExitStatus),
     /// 用户取消（已杀进程组并发出 download-cancelled）
     Cancelled,
+    /// 连续运行达到轮换阈值（已优雅终止并保留 `.aria2` 控件），应立即重启刷新临时重定向链接
+    Rotated,
+}
+
+/// hfd.sh 未完成（网络中断/限流/个别文件失败）时自动续传次数上限；hfd 会跳过已完成文件并续传 `.aria2`。
+const HFD_RESUME_MAX: u32 = 3;
+/// 自动续传退避（秒；逐次递增，等待期间每 1s 检查取消）。
+const HFD_RESUME_BACKOFF_SECS: [u64; 3] = [30, 90, 180];
+/// hf-mirror 会 302 到 Xet CAS 的 1 小时临时签名 URL，aria2c 重试会复用旧重定向地址导致永久 403；
+/// 单次运行到点优雅重启 hfd（保留 `.aria2` 进度）以重新解析重定向。
+const HFD_ROTATE_AFTER_SECS: u64 = 40 * 60;
+/// aria2c 并发：单文件连接数 / 同时下载文件数（hfd 默认 4×5=20 连接，易触发 hf-mirror 429）。
+const HFD_ARIA2_CONNECTIONS: &str = "4";
+const HFD_ARIA2_CONCURRENT_FILES: &str = "2";
+
+fn hfd_resume_backoff_secs(attempt: u32) -> u64 {
+    let idx = attempt.saturating_sub(1) as usize;
+    HFD_RESUME_BACKOFF_SECS
+        .get(idx)
+        .copied()
+        .unwrap_or_else(|| HFD_RESUME_BACKOFF_SECS[HFD_RESUME_BACKOFF_SECS.len() - 1])
+}
+
+/// 运行一次 hfd.sh；未完成且未取消时保留已下文件自动续传（最多 `HFD_RESUME_MAX` 次）。
+#[allow(clippy::too_many_arguments)]
+async fn hfd_run_with_resume(
+    app: &Arc<Ctx>,
+    model_id: &str,
+    repo: &str,
+    includes: &[String],
+    script: &std::path::Path,
+    dest_dir: &std::path::Path,
+    endpoint: &str,
+    proxy: &str,
+    cancel_flag: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    revision: Option<&str>,
+) -> Result<(), AppError> {
+    let mut resume_attempt: u32 = 0;
+    loop {
+        match hfd_download_one(
+            app,
+            model_id,
+            repo,
+            includes,
+            script,
+            dest_dir,
+            endpoint,
+            proxy,
+            cancel_flag,
+            revision,
+        )
+        .await?
+        {
+            HfdOutcome::Cancelled => return Ok(()),
+            HfdOutcome::Rotated => {
+                resume_attempt = 0;
+                continue;
+            }
+            HfdOutcome::Exited(st) => {
+                if st.success() {
+                    return Ok(());
+                }
+                let code = st.code();
+                if resume_attempt >= HFD_RESUME_MAX {
+                    return Err(AppError::msg(format!(
+                        "hfd.sh 下载未完成（仓库 {}，退出码 {:?}），已自动续传 {} 次仍失败；请检查磁盘空间/网络（日志 429=hf-mirror 限流，403=临时链接过期；可稍后重新点击「下载」），查看 {}，已下载文件保留",
+                        repo,
+                        code,
+                        HFD_RESUME_MAX,
+                        dest_dir.join(".hfd").join("download.log").display()
+                    )));
+                }
+                resume_attempt += 1;
+                let wait = hfd_resume_backoff_secs(resume_attempt);
+                let msg = format!(
+                    "hfd 下载未完成（仓库 {}，退出码 {:?}），已保留已下载文件，{} 秒后自动续传（{}/{}）",
+                    repo, code, wait, resume_attempt, HFD_RESUME_MAX
+                );
+                crate::common::utils::logger::write_log(
+                    "WARN",
+                    "DOWNLOAD",
+                    &format!("[{}] {}", model_id, msg),
+                );
+                app.emit(
+                    "model-log",
+                    serde_json::json!({ "model_id": model_id, "line": msg, "source": "stderr" }),
+                )
+                .ok();
+                for _ in 0..wait {
+                    if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                        app.emit(
+                            "download-cancelled",
+                            serde_json::json!({ "model_id": model_id, "type": "model" }),
+                        )
+                        .ok();
+                        return Ok(());
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
+            }
+        }
+    }
 }
 
 /// 单个仓库的 hfd 执行 + 日志转发 + 进度折算（由 hfd_download_repos 逐仓库调用）。
@@ -749,6 +847,8 @@ async fn hfd_download_one(
 
     let mut cmd = tokio::process::Command::new("bash");
     cmd.arg(script).arg(repo);
+    // 降并发，避免大仓库启动时 4×5=20 并发请求触发 hf-mirror 429 限流
+    cmd.args(["-x", HFD_ARIA2_CONNECTIONS, "-j", HFD_ARIA2_CONCURRENT_FILES]);
     if let Some(rev) = revision.filter(|r| !r.trim().is_empty()) {
         cmd.arg("--revision").arg(rev.trim());
     }
@@ -828,14 +928,16 @@ async fn hfd_download_one(
 
     let mut ticker = tokio::time::interval(std::time::Duration::from_secs(2));
     ticker.tick().await;
+    let rotate_deadline =
+        tokio::time::Instant::now() + std::time::Duration::from_secs(HFD_ROTATE_AFTER_SECS);
 
     let mut tracker = SpeedTracker::from_existing(0);
     let mut last_progress = 0u8;
     let mut last_speed = 0u64;
-    let status = loop {
+    let exit_res = loop {
         tokio::select! {
             st = &mut rx => {
-                break st.map_err(|e| AppError::msg(format!("等待 hfd.sh 退出失败: {}", e)))?;
+                break Some(st);
             }
             _ = ticker.tick() => {
                 if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
@@ -890,10 +992,36 @@ async fn hfd_download_one(
                     }
                 }
             }
+            _ = tokio::time::sleep_until(rotate_deadline) => {
+                break None;
+            }
         }
     };
 
-    let status = status.map_err(|e| AppError::msg(format!("hfd.sh 执行失败: {}", e)))?;
+    let exit_res = match exit_res {
+        Some(r) => r,
+        None => {
+            let msg = format!(
+                "hfd 已连续运行 {} 分钟，断点重启以刷新 hf-mirror/Xet 临时下载链接（避免 1 小时签名过期 403），已下载文件保留",
+                HFD_ROTATE_AFTER_SECS / 60
+            );
+            crate::common::utils::logger::write_log(
+                "INFO",
+                "DOWNLOAD",
+                &format!("[{}] {}", model_id, msg),
+            );
+            app.emit(
+                "model-log",
+                serde_json::json!({ "model_id": model_id, "line": msg, "source": "stdout" }),
+            )
+            .ok();
+            stop_hfd_process_group_gracefully(pid, &mut rx).await;
+            return Ok(HfdOutcome::Rotated);
+        }
+    };
+    let status = exit_res
+        .map_err(|e| AppError::msg(format!("等待 hfd.sh 退出失败: {}", e)))?
+        .map_err(|e| AppError::msg(format!("hfd.sh 执行失败: {}", e)))?;
     Ok(HfdOutcome::Exited(status))
 }
 
@@ -1227,6 +1355,42 @@ fn kill_hfd_process_group(pid: u32, force: bool) {
             .args(["/PID", &pid.to_string(), "/T", "/F"])
             .status();
     }
+}
+
+/// 进程组内是否仍有存活进程（rotation 时等 aria2c 写完 `.aria2` 控件并退出再重启）。
+#[cfg(unix)]
+fn hfd_group_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    std::process::Command::new("kill")
+        .args(["-0", "--", &format!("-{}", pid)])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn hfd_group_alive(_pid: u32) -> bool {
+    false
+}
+
+/// 优雅终止 hfd 进程组：TERM → 等 aria2c 保存进度并完全退出（超时才 KILL），避免新旧 aria2c 双写。
+async fn stop_hfd_process_group_gracefully(
+    pid: u32,
+    rx: &mut tokio::sync::oneshot::Receiver<std::io::Result<std::process::ExitStatus>>,
+) {
+    kill_hfd_process_group(pid, false);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    while hfd_group_alive(pid) && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    if hfd_group_alive(pid) {
+        kill_hfd_process_group(pid, true);
+    }
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), rx).await;
 }
 
 /// 从远程 model.json 解析指定模型的权威镜像（与启动流程一致，镜像由远程唯一指定）：
@@ -5571,5 +5735,18 @@ mod tests {
         let skipped = push_sglang_args(&mut args, Some(8192), &manifest);
         assert!(args.is_empty(), "SGLang 不应注入重复 flag: {:?}", args);
         assert_eq!(skipped, vec!["--context-length".to_string()]);
+    }
+
+    /// hfd 自动续传退避递增；轮换周期必须早于 Xet 临时签名 1 小时过期；并发低于 hfd 默认 4×5
+    #[test]
+    fn hfd_resume_and_rotation_policy() {
+        assert_eq!(hfd_resume_backoff_secs(1), 30);
+        assert_eq!(hfd_resume_backoff_secs(2), 90);
+        assert_eq!(hfd_resume_backoff_secs(3), 180);
+        assert_eq!(hfd_resume_backoff_secs(4), 180);
+        assert!(HFD_ROTATE_AFTER_SECS < 3600);
+        assert!(HFD_ROTATE_AFTER_SECS >= 1800);
+        assert!(HFD_ARIA2_CONNECTIONS.parse::<u32>().unwrap() <= 4);
+        assert!(HFD_ARIA2_CONCURRENT_FILES.parse::<u32>().unwrap() <= 2);
     }
 }

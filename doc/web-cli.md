@@ -129,6 +129,7 @@ RPC 成功：`{"ok":true,"data":...}`；失败：`{"ok":false,"code":"...","erro
 | 测试页一直停在加载中 | 现在分别在 `start_test_ui`（10s）、`/test-ui/v1/models`（8s）、iframe 导航（25s）设了超时并显示原因；按提示确认模型已完全启动后点「刷新」 |
 | 多机模型提示「引擎进程正常退出（exit=0）」/「被信号终止」 | 多机前台 `docker exec` 退出不代表引擎退出；程序会探测 `/v1/models`，API 仍可用时保留容器与运行状态，不误报正常退出。若 API 也不可用，再按容器退出与日志尾部排查 |
 | 下载/启动请求超时 | 进度以 SSE 为准；反代需 `proxy_read_timeout 3600s` |
+| 下载报 403/429 或 `Download incomplete` | 已下载文件与 `.aria2` 控件保留。后端每 40 分钟断点重启 hfd 刷新 hf-mirror→Xet 的 1 小时临时签名（403），并以 `-x 4 -j 2` 降并发、失败退避重试（429）；仍失败时查看 `<data>/models/<id>/.hfd/download.log`，稍后重新点「下载」即可续传，勿手删已下文件/`.aria2` |
 | 数据目录属主错乱 | 不要用 root 跑服务；`sudo chown -R $USER <data>` |
 
 ## 9. 从桌面版迁移

@@ -993,8 +993,14 @@ async function handleDownload(btn) {
       showToast(errMsg);
       renderModelTable();
     } else {
-      showToast(_t("下载失败: ") + e);
       delete S().downloadingModels[modelId];
+      // 下载中断（hfd 未完成等）保留已下文件：重扫 .part 并提示可续传，避免误以为要从头下
+      try {
+        const parts = await invoke()("scan_part_files");
+        S().partFiles = {};
+        for (const p of parts) S().partFiles[p.model_id] = p.existing_size;
+      } catch (_) {}
+      showToast(_t("下载失败: ") + e + _t("（已保留已下载文件，可再点「下载/继续下载」断点续传）"));
       renderModelTable();
     }
   }

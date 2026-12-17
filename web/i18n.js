@@ -411,6 +411,7 @@ const EN = {
   "环境准备（首次使用）": "Setup (first run)",
   "已中断": "Interrupted",
   "，可继续断点续传）": " — resumable)",
+  "（已保留已下载文件，可再点「下载/继续下载」断点续传）": " (downloaded files are kept; click Download/Resume again to resume)",
   "缺失": "missing",
   " 个文件": " files",
   "缺失文件": "Missing files",
