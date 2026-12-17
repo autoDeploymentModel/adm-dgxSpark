@@ -16,7 +16,8 @@
 #   DSV41_UPSTREAM_REF   上游 pin ref（默认 v1214）
 #   DSV41_UPSTREAM_DIR   上游源码缓存目录（默认 $HOME/.cache/adm-dsv41-upstream）
 #   DOCKER_PLATFORM      构建平台（默认 linux/arm64）
-#   HTTP_PROXY / HTTPS_PROXY / NO_PROXY 等：若已导出则同时作为 --build-arg 传入 RUN 步骤
+#   DSV41_BUILD_NETWORK  docker build 的 --network（Linux 默认 host，便于 RUN 访问宿主机 127.0.0.1 代理；置空关闭）
+#   HTTP_PROXY / HTTPS_PROXY / NO_PROXY / ALL_PROXY（大小写均可）：若已导出则作为 --build-arg 传给 RUN 步骤
 set -euo pipefail
 export LC_ALL=C
 
@@ -24,6 +25,13 @@ UPSTREAM_REPO="${DSV41_UPSTREAM_REPO:-https://github.com/MiaAI-Lab/DeepSeek-V4.1
 UPSTREAM_REF="${DSV41_UPSTREAM_REF:-v1214}"
 UPSTREAM_DIR="${DSV41_UPSTREAM_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/adm-dsv41-upstream}"
 DOCKER_PLATFORM="${DOCKER_PLATFORM:-linux/arm64}"
+if [ "${DSV41_BUILD_NETWORK+x}" = "x" ]; then
+  BUILD_NETWORK="$DSV41_BUILD_NETWORK"
+elif [ "$(uname -s 2>/dev/null || true)" = "Linux" ]; then
+  BUILD_NETWORK="host"
+else
+  BUILD_NETWORK=""
+fi
 
 TF_REPO="https://github.com/ashhart/TensorFold.git"
 TF_REF="83b5b7f186570f74066f31454b43f499d54a8628"
@@ -124,18 +132,23 @@ BUILD_ARGS=(
   --build-arg "ZIG_MIRRORS=$ZIG_MIRRORS"
   --build-arg "IMAGE_HASH=$HASH"
 )
-for pv in HTTP_PROXY HTTPS_PROXY FTP_PROXY NO_PROXY ALL_PROXY; do
-  eval "val=\${$pv:-}"
-  [ -z "$val" ] || BUILD_ARGS+=(--build-arg "$pv=$val")
+PROXY_ARGS=()
+for pv in HTTP_PROXY HTTPS_PROXY FTP_PROXY NO_PROXY ALL_PROXY http_proxy https_proxy ftp_proxy no_proxy all_proxy; do
+  val="${!pv:-}"
+  [ -z "$val" ] || { BUILD_ARGS+=(--build-arg "$pv=$val"); PROXY_ARGS+=("$pv"); }
 done
+NETWORK_ARGS=()
+[ -z "$BUILD_NETWORK" ] || NETWORK_ARGS+=(--network "$BUILD_NETWORK")
+[ ${#PROXY_ARGS[@]} -eq 0 ] || log "已转发代理构建参数: ${PROXY_ARGS[*]}（Docker RUN 通过代理访问 GitHub/apt 等）"
 
-log "开始 docker build（首次构建约 25 GB，需访问 nvcr.io / apt / Zig 源 / GitHub / libjpeg / libwebp 网络）..."
+log "开始 docker build（首次构建约 25 GB，需访问 nvcr.io / apt / Zig 源 / GitHub / libjpeg / libwebp 网络；network=${BUILD_NETWORK:-default}）..."
 docker build \
   --platform "$DOCKER_PLATFORM" \
   -t "$TAG" \
   -f "$CTX/Dockerfile" \
+  "${NETWORK_ARGS[@]}" \
   "${BUILD_ARGS[@]}" \
-  "$CTX" || die "docker build 失败（检查 daemon 网络 / 代理 / --base 是否可达）"
+  "$CTX" || die "docker build 失败（检查 daemon 网络 / 代理 / --base 是否可达；GitHub 连接被重置时请 export HTTP_PROXY/HTTPS_PROXY 或小写版本后重跑）"
 
 # 4) 构建后校验：LABEL tf.hash + 镜像内文件齐全
 LABEL_HASH=$(docker image inspect -f '{{index .Config.Labels "tf.hash"}}' "$TAG" 2>/dev/null || true)
