@@ -29,6 +29,9 @@ const ENGRAM_SHARDS: [(&str, u64); 2] = [
     ("model-00047-of-00048.safetensors", 101535150936),
     ("model-00048-of-00048.safetensors", 101537926640),
 ];
+/// Engram 源分片下载尝试次数（含首次）：hfd 偶尔退出码 0 但分片被截断（Xet/镜像链路），
+/// 校验不符时清理损坏分片后自动重下一次。
+const ENGRAM_FETCH_MAX_ATTEMPTS: u32 = 2;
 const ENGINE_LABEL_FIXED: &str = "ashhart/TensorFold@83b5b7f18657";
 const REF_TF_REPO: &str = "https://github.com/ashhart/TensorFold.git";
 const REF_TF_REV: &str = "c4646171139ee8a3c38103eaa1699dad226ec12b";
@@ -1909,6 +1912,63 @@ fn engram_src_ready(dir: &Path) -> bool {
     })
 }
 
+/// Engram 源缓存巡检结果（`check_and_heal_engram_src`）。
+#[derive(Debug, Default, PartialEq, Eq)]
+struct EngramSrcCheck {
+    ready: bool,
+    /// 需写入 model-log 的 WARN 说明（大小不符、自动清理或保留续传）。
+    notes: Vec<String>,
+}
+
+/// 巡检 `<data>/tensorfold/cache/engram-src-<rev8>/` 并自愈损坏残留，使准备流程幂等可恢复：
+/// - 大小正确的分片与元数据保留；
+/// - 大小不符且存在 `.aria2` 控制文件 → 保留原文件，交给 hfd/aria2c 断点续传；
+/// - 大小不符（或 0 字节）且无控制文件 → 删除，交给 hfd 重新下载（避免用户手工删整个缓存目录）；
+/// - 数据文件缺失但残留孤立 `.aria2` → 删除控制文件，避免 aria2c 误用旧位图。
+/// 返回 `ready=false` 时调用方需运行 hfd 拉取。
+fn check_and_heal_engram_src(dir: &Path) -> EngramSrcCheck {
+    check_and_heal_engram_src_with(dir, &ENGRAM_SHARDS)
+}
+
+fn check_and_heal_engram_src_with(dir: &Path, specs: &[(&str, u64)]) -> EngramSrcCheck {
+    let index_ok = file_non_empty(&dir.join("config.json"))
+        && file_non_empty(&dir.join("model.safetensors.index.json"));
+    let mut shards_ok = true;
+    let mut notes = Vec::new();
+    for (name, want) in specs {
+        let p = dir.join(name);
+        let aria2 = dir.join(format!("{}.aria2", name));
+        let got = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+        if got == *want {
+            continue;
+        }
+        shards_ok = false;
+        if got == 0 {
+            let _ = std::fs::remove_file(&p);
+            if aria2.exists() {
+                let _ = std::fs::remove_file(&aria2);
+            }
+            continue;
+        }
+        if aria2.exists() {
+            notes.push(format!(
+                "Engram 分片 {} 不完整（期望 {} 字节，实际 {} 字节），检测到 .aria2 控制文件，保留断点续传",
+                name, want, got
+            ));
+        } else {
+            let _ = std::fs::remove_file(&p);
+            notes.push(format!(
+                "Engram 分片 {} 大小不符（期望 {} 字节，实际 {} 字节），已自动清理残留，将重新下载",
+                name, want, got
+            ));
+        }
+    }
+    EngramSrcCheck {
+        ready: index_ok && shards_ok,
+        notes,
+    }
+}
+
 fn engram_packed_dir_ok(dir: &Path, rank: u32) -> bool {
     file_non_empty(&dir.join(format!("engram-l1-r{}of2.bin", rank)))
         && file_non_empty(&dir.join(format!("engram-l14-r{}of2.bin", rank)))
@@ -3033,26 +3093,11 @@ async fn prepare_step3_engram(
     let node = worker_node(mn)?.clone();
     let uid_gid = local_uid_gid().await?;
     std::fs::create_dir_all(&layout.engram_src_dir)?;
-    let index_ok = file_non_empty(&layout.engram_src_dir.join("model.safetensors.index.json"))
-        && file_non_empty(&layout.engram_src_dir.join("config.json"));
-    let mut shards_ok = true;
-    for (name, want) in ENGRAM_SHARDS {
-        let p = layout.engram_src_dir.join(name);
-        match std::fs::metadata(&p) {
-            Ok(m) if m.len() == want => {}
-            Ok(m) if m.len() > 0 => {
-                bail!(
-                    "Engram 分片 {} 大小不符（期望 {} 字节，实际 {} 字节）：请删除 {} 后重试",
-                    name,
-                    want,
-                    m.len(),
-                    layout.engram_src_dir.display()
-                );
-            }
-            _ => shards_ok = false,
-        }
+    let src_check = check_and_heal_engram_src(&layout.engram_src_dir);
+    for note in &src_check.notes {
+        tf_log(ctx, model_id, "WARN", note);
     }
-    if !index_ok || !shards_ok {
+    if !src_check.ready {
         let includes = vec![
             "config.json".to_string(),
             "model.safetensors.index.json".to_string(),
@@ -3070,27 +3115,56 @@ async fn prepare_step3_engram(
                 layout.engram_src_dir.display()
             ),
         );
-        crate::pages::model_list::hfd_fetch_repo_to(
-            ctx,
-            model_id,
-            ENGRAM_ID,
-            Some(ENGRAM_REV),
-            &includes,
-            &layout.engram_src_dir,
-        )
-        .await?;
-        for (name, want) in ENGRAM_SHARDS {
-            let p = layout.engram_src_dir.join(name);
-            let got = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
-            if got != want {
-                bail!(
-                    "Engram 分片 {} 下载后大小不符（期望 {} 字节，实际 {} 字节）：请删除 {} 并重新准备",
-                    name,
-                    want,
-                    got,
-                    layout.engram_src_dir.display()
+        let mut last_mismatch: Option<(String, u64, u64)> = None;
+        for attempt in 1..=ENGRAM_FETCH_MAX_ATTEMPTS {
+            if attempt > 1 {
+                tf_log(
+                    ctx,
+                    model_id,
+                    "WARN",
+                    &format!(
+                        "Engram 分片下载后仍不完整，已清理损坏分片并重试（{}/{}）",
+                        attempt, ENGRAM_FETCH_MAX_ATTEMPTS
+                    ),
                 );
             }
+            crate::pages::model_list::hfd_fetch_repo_to(
+                ctx,
+                model_id,
+                ENGRAM_ID,
+                Some(ENGRAM_REV),
+                &includes,
+                &layout.engram_src_dir,
+            )
+            .await?;
+            last_mismatch = None;
+            for (name, want) in ENGRAM_SHARDS {
+                let p = layout.engram_src_dir.join(name);
+                let got = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                if got != want {
+                    if last_mismatch.is_none() {
+                        last_mismatch = Some((name.to_string(), want, got));
+                    }
+                    // 清理损坏分片及其 .aria2 控制文件，避免下次续传继续复用坏位图
+                    let _ = std::fs::remove_file(&p);
+                    let _ = std::fs::remove_file(
+                        layout.engram_src_dir.join(format!("{}.aria2", name)),
+                    );
+                }
+            }
+            if last_mismatch.is_none() {
+                break;
+            }
+        }
+        if let Some((name, want, got)) = last_mismatch {
+            bail!(
+                "Engram 分片 {} 下载后大小不符（期望 {} 字节，实际 {} 字节），已自动重试 {} 次仍失败：请检查磁盘空间与网络后重新准备（损坏分片已清理：{}）",
+                name,
+                want,
+                got,
+                ENGRAM_FETCH_MAX_ATTEMPTS,
+                layout.engram_src_dir.display()
+            );
         }
         if !file_non_empty(&layout.engram_src_dir.join("model.safetensors.index.json"))
             || !file_non_empty(&layout.engram_src_dir.join("config.json"))
@@ -4559,7 +4633,7 @@ async fn start_tensorfold_inner(
         .ok()
         .map(|s| s.trim().to_string());
     if saved.as_deref() != Some(fp.as_str()) {
-        bail!("请先在准备弹窗执行一键准备（prepared 指纹未就绪或不匹配）");
+        bail!("启动前准备未完成（prepared 指纹未就绪或不匹配），请重新点击「启动」自动准备");
     }
 
     // 2. 镜像预检（不拉取）
@@ -4574,13 +4648,13 @@ async fn start_tensorfold_inner(
     let worker_ident = image_ident_worker(&node, key, &dk, &image).await;
     if worker_ident == "missing" {
         bail!(
-            "worker 节点缺少镜像 {}，请先在准备弹窗执行一键准备同步镜像",
+            "worker 节点缺少镜像 {}，请重新点击「启动」自动准备同步镜像",
             image
         );
     }
     if worker_ident != local_ident {
         bail!(
-            "worker 节点镜像 {} 与本机不一致，请重新执行一键准备同步镜像",
+            "worker 节点镜像 {} 与本机不一致，请重新点击「启动」自动准备同步镜像",
             image
         );
     }
@@ -5670,6 +5744,88 @@ mod tests {
             Some(100.5)
         );
         assert_eq!(parse_mem_available_gib("MemTotal: 1 kB"), None);
+    }
+
+    fn unique_test_dir(tag: &str) -> PathBuf {
+        let mut d = std::env::temp_dir();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|x| x.as_nanos())
+            .unwrap_or(0);
+        d.push(format!("adm-tf-engram-{}-{}-{}", tag, std::process::id(), nanos));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn seed_engram_meta(dir: &Path) {
+        std::fs::write(dir.join("config.json"), "{}").unwrap();
+        std::fs::write(dir.join("model.safetensors.index.json"), "{}").unwrap();
+    }
+
+    #[test]
+    fn engram_src_heal_removes_truncated_shard_without_aria2() {
+        let dir = unique_test_dir("truncated");
+        seed_engram_meta(&dir);
+        let specs = [("a.bin", 100u64), ("b.bin", 200u64)];
+        std::fs::write(dir.join("a.bin"), vec![1u8; 40]).unwrap();
+        std::fs::write(dir.join("b.bin"), vec![1u8; 200]).unwrap();
+
+        let c = check_and_heal_engram_src_with(&dir, &specs);
+        assert!(!c.ready);
+        assert!(!dir.join("a.bin").exists());
+        assert!(dir.join("b.bin").exists());
+        assert_eq!(c.notes.len(), 1);
+        assert!(c.notes[0].contains("大小不符"), "{}", c.notes[0]);
+        assert!(c.notes[0].contains("已自动清理"), "{}", c.notes[0]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn engram_src_heal_keeps_resumable_partial_with_aria2() {
+        let dir = unique_test_dir("resume");
+        seed_engram_meta(&dir);
+        let specs = [("a.bin", 100u64), ("b.bin", 200u64)];
+        std::fs::write(dir.join("a.bin"), vec![1u8; 40]).unwrap();
+        std::fs::write(dir.join("a.bin.aria2"), b"ctl").unwrap();
+        std::fs::write(dir.join("b.bin"), vec![1u8; 200]).unwrap();
+
+        let c = check_and_heal_engram_src_with(&dir, &specs);
+        assert!(!c.ready);
+        assert!(dir.join("a.bin").exists());
+        assert!(dir.join("a.bin.aria2").exists());
+        assert_eq!(c.notes.len(), 1);
+        assert!(c.notes[0].contains("断点续传"), "{}", c.notes[0]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn engram_src_heal_cleans_orphan_aria2_and_zero_file() {
+        let dir = unique_test_dir("orphan");
+        let specs = [("a.bin", 100u64), ("b.bin", 100u64)];
+        std::fs::write(dir.join("a.bin.aria2"), b"ctl").unwrap();
+        std::fs::write(dir.join("b.bin"), b"").unwrap();
+
+        let c = check_and_heal_engram_src_with(&dir, &specs);
+        assert!(!c.ready);
+        assert!(!dir.join("a.bin.aria2").exists());
+        assert!(!dir.join("b.bin").exists());
+        assert!(c.notes.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn engram_src_heal_reports_ready_only_with_meta_and_exact_sizes() {
+        let dir = unique_test_dir("ready");
+        let specs = [("a.bin", 100u64), ("b.bin", 200u64)];
+        std::fs::write(dir.join("a.bin"), vec![1u8; 100]).unwrap();
+        std::fs::write(dir.join("b.bin"), vec![1u8; 200]).unwrap();
+        // 缺元数据 → 仍需下载
+        assert!(!check_and_heal_engram_src_with(&dir, &specs).ready);
+        seed_engram_meta(&dir);
+        let c = check_and_heal_engram_src_with(&dir, &specs);
+        assert!(c.ready);
+        assert!(c.notes.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

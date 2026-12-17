@@ -53,6 +53,8 @@ declare global {
       /** 最近一次模型异常退出的结论（model-stopped.reason，OOM/崩溃等） */
       lastModelExitReason?: string;
       pullProgress: Record<string, number>;
+      /** 启动流程当前阶段文本（model_id → 文本；TensorFold 自动准备/启动时显示在「启动」按钮上） */
+      startStatusText?: Record<string, string>;
       localModels: any[];
       partFiles: Record<string, any>;
       downloadingModels: Record<string, any>;
@@ -60,8 +62,6 @@ declare global {
       preprocessUnused?: never;
       /** TensorFold 每条目的 tensorfold_setup_status 缓存（model_id → status） */
       tensorfoldStatus: Record<string, TensorfoldSetupStatus>;
-      /** tensorfold-prepare 事件最近一次状态（model_id → payload） */
-      tensorfoldPrepare?: Record<string, TensorfoldPreparePayload>;
       modelTypes: any[];
       currentTypeFilter: string;
       currentDeviceFilter: string;

@@ -3,21 +3,21 @@
 > **唯一施工依据**：面向执行者（AI Agent / 工程师）。按 §8 顺序执行；文件路径、函数 / 命令 / 事件 / 容器 / 挂载名、常量逐字照做，不得跳步、不得自行发明契约。
 > 目标机型：2× DGX Spark（GB10，128 GB 统一内存/台，ARM64 · CUDA 13 · sm_121），CX7 双轨 RoCEv2 直连（默认双轨；第二轨不可达自动降级单轨）。**head = rank 0 = ADM-BE 所在机；worker = rank 1 = `multi_node_args.nodes[1]`**。
 > 上游配方：`https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks`（`main` / tag `v1214`）。
-> 状态：**已实现（v1，2026-12-16）**：core 准备/启停与看门狗、双轨设置与一键部署、RPC 38→40、前端卡片与准备弹窗、`scripts/docker/dsv41-tensorfold/build-image.sh` 与内嵌静态资源均已落地；`cargo test --workspace`、`pnpm typecheck` 通过。实现时同次同步 `doc/web-cli-implementation-spec.md`、`doc/model.json`、`doc/web-cli.md`、`AGENTS.md`。
+> 状态：**已实现（v1，2026-12-16；2026-12-17 交互简化：取消准备/提示弹窗，启动按钮自动准备+显示阶段状态）**：core 准备/启停与看门狗、双轨设置与一键部署、RPC 38→40、前端卡片自动准备与按钮状态、`scripts/docker/dsv41-tensorfold/build-image.sh` 与内嵌静态资源均已落地；`cargo test --workspace`、`pnpm typecheck` 通过。实现时同次同步 `doc/web-cli-implementation-spec.md`、`doc/model.json`、`doc/web-cli.md`、`AGENTS.md`。
 
 ## 1. 目标与范围
 
-在首页模型卡片上支持 **DeepSeek-V4.1-Flash-1214（EXL3 mul1）双机 TensorFold（TP=2）**：设置页「DGX直连配置」增加双轨 RoCEv2 配置并把一键部署扩展为配两个 PCIe twin 网口，TensorFold 用双轨通信（第二轨不可达自动降级单轨）；卡片 + 准备弹窗完成一次性准备（镜像 / 主权重 / Engram / 资产），`start_model` / `stop_model` 启停两 rank + 视觉 sidecar，对外提供 `http://<head>:<PORT>/v1` 的 OpenAI/Anthropic 兼容接口；日志写入统一 JSONL。
+在首页模型卡片上支持 **DeepSeek-V4.1-Flash-1214（EXL3 mul1）双机 TensorFold（TP=2）**：设置页「DGX直连配置」增加双轨 RoCEv2 配置并把一键部署扩展为配两个 PCIe twin 网口，TensorFold 用双轨通信（第二轨不可达自动降级单轨）；卡片「启动」自动准备（镜像 / 主权重 / Engram / 资产 / 指纹，未完成项直接执行）并在按钮上显示阶段状态，`start_model` / `stop_model` 启停两 rank + 视觉 sidecar，对外提供 `http://<head>:<PORT>/v1` 的 OpenAI/Anthropic 兼容接口；日志写入统一 JSONL。
 
 ### 1.1 已锁定决策（不再讨论）
 
 | # | 决策 | 结论 |
 |---|---|---|
-| D1 | 入口 | **首页模型卡片**（`web/views/model_list.js`）：不新增底部 Tab / 路由 / 独立视图，不设 `hidden_in_list`；卡片不设「准备」按钮，准备入口为**准备弹窗**（由「启动」检查未通过时的提示弹窗打开）；未就绪点「启动」检测全部准备逻辑并弹对应提示弹窗 |
+| D1 | 入口 | **首页模型卡片**（`web/views/model_list.js`）：不新增底部 Tab / 路由 / 独立视图，不设 `hidden_in_list`；卡片不设「准备」按钮；点「启动」时自动检测全部准备逻辑，未完成项直接执行 `tensorfold_prepare` 后继续启动（不弹窗），阶段/进度显示在「启动」按钮上 |
 | D2 | 镜像 | `scripts/docker/dsv41-tensorfold/build-image.sh` 克隆上游 pin commit **本地构建**（默认只落本机 Docker，不依赖 registry；`--tag` / `--base` / `--save` / `--push` 可选，§3.4）；worker 由 prepare 用 `docker save \| ssh docker load` 同步；启动只存在性预检不拉取 |
 | D3 | 双轨网络 | **默认双轨**：设置页「DGX直连配置」新增「双轨 RoCEv2」配置（`multi_node_args.dual_rail` 默认 `true`、`rail2_ip_a="192.168.178.11"`、`rail2_ip_b="192.168.178.12"`）；扩展 `dgx_deploy` 一键直连：主轨沿用 `192.168.177.11/12/24`，PCIe twin 第二网口配 `rail2_ip_a`/`rail2_ip_b`（同 /24），写进同一份 `/etc/netplan/40-cx7.yaml`（写前备份 `.adm-bak`，已部署单轨机器可幂等补配）；TensorFold 按上游 `rails()` + `probe_rails()` 自动取双轨，第二轨不可达/未配置 → WARN 并降级单轨，不阻断；`dual_rail=false` 时仅单轨 |
 | D4 | Engram 下载 | 复用 `hfd.sh` 基础设施（hf-mirror / 代理 / 续传）下到 `<data>/tensorfold/cache/engram-src-<rev8>/` |
-| D5 | 参数 | **全部在模型清单 `vllm_env`**（上游 `config.sh` 同名 `KEY=VALUE`；缺省 = 内置默认 = 上游默认）；不新增 `Settings` / `config.json` 字段、无页面调参 UI（弹窗只读展示） |
+| D5 | 参数 | **全部在模型清单 `vllm_env`**（上游 `config.sh` 同名 `KEY=VALUE`；缺省 = 内置默认 = 上游默认）；不新增 `Settings` / `config.json` 字段、无页面调参 UI |
 | D6 | 看门狗 | Rust 异步任务（本机 + SSH 读 `/proc/meminfo`，超阈值 `docker stop` 两 rank 并记日志） |
 | D7 | DERISKED 变体 | 不做（不新增清单条目 / 分支） |
 | D8 | 命名 | `engine: "tensorfold"`；`model_id: "DeepSeek-V4.1-Flash-1214"`；容器 `adm-tensorfold-<model_id>-rank-{0,1}` / `adm-tensorfold-<model_id>-vision`；新事件 `tensorfold-prepare` |
@@ -280,21 +280,16 @@ docker run --rm --entrypoint tf-dsv41 "tensorfold-dsv41:dsv41-mul1-tp2-$HASH" --
 1. `engineLabel`：`tensorfold` → ` · TensorFold`。
 2. 状态缓存：`S().tensorfoldStatus[modelId]`；页面 `init()`（拿到模型清单后）对每个 `engine === "tensorfold"` 条目调用 `tensorfold_setup_status({ modelId })`（失败忽略）。`model-started` / `model-stopped` 后重拉 status。
 3. 卡片：
-   - 不提供卡片「准备」按钮（删除原 `data-tf-prep-btn` / `准备 ✓` / `准备 未就绪` 按钮）；准备弹窗由「启动」检查未通过时的提示弹窗内「打开准备弹窗」进入。
+   - 不提供卡片「准备」按钮（删除原 `data-tf-prep-btn` / `准备 ✓` / `准备 未就绪` 按钮）；不提供准备弹窗与「启动前检查未通过」提示弹窗。
    - 「下载」沿用现有 `handleDownload`（主权重通过清单 `model_download_files` 下载）。
-   - 「启动」：点击时先调 `tensorfold_setup_status({ modelId })` **全量检测全部准备逻辑**（节点 `nodes.configured` / `nodes.workerOk`、链路 `link.ok`、镜像 `image.local && image.worker`、主权重 `weights.localReady && weights.workerReady`、Engram `engram.srcReady && packedR0 && packedR1`、资产 `assets.ready`、指纹 `prepared.ready`）：全部通过才走现有 `handleStart` 调 `start_model`（清单 `vllmEnv` 已由现有逻辑透传）；任一未通过**不调用 `start_model`**，弹出「启动前检查未通过」提示弹窗（列出各缺失项与对应操作提示，按钮「关闭」/「打开准备弹窗」）；状态拉取失败则 toast 提示并中止启动。
+   - 「启动」：点击后置位 `S().startingModelId`（按钮禁用并显示阶段文本 `S().startStatusText[modelId]`），先调 `tensorfold_setup_status({ modelId })`：全部准备步骤（镜像 `image.local && image.worker`、主权重 `weights.localReady && weights.workerReady`、Engram `engram.srcReady && packedR0 && packedR1`、资产 `assets.ready`、指纹 `prepared.ready`）已就绪直接走 `start_model`；有未完成项则直接调用 `tensorfold_prepare({ modelId })`（幂等跳过已完成步骤）后继续 `start_model`（清单 `vllmEnv` 由现有逻辑透传）。状态拉取失败同样尝试 `tensorfold_prepare`；错误经 toast 展示，不弹窗。
    - 运行中：保留「关闭模型」；`engine=tensorfold` **隐藏「查看模型」**（无 WebUI；测试走底部「测试」Tab）。
-4. 准备弹窗（复用 `modal-overlay` / `modal-box`，样式前缀 `tf-`；`mount` 注入、`unmount` 隐藏/清理）必须含：
-   - 标题 `双机准备 · <model_id>` + 关闭按钮；
-   - 状态行：worker SSH/节点、链路（双轨轨数 / 单轨降级及原因，取 `link.detail`）、内存（`headAvailGib` / `workerAvailGib`）、磁盘（`headFreeGib` / `workerFreeGib`）；
-   - API 行：`http://<location.hostname>:<PORT>/v1`（PORT 取清单 `vllm_env` 的 `PORT`，缺省 8888）+ 「复制 API 地址」+「去测试页」（`location.hash` 跳现有测试路由）；
-   - 步骤列表 ①镜像 ②主权重 ③Engram ④资产 ⑤就绪（字段映射 §4.4.1）+ 进度尾行（最近一条 `model-log` / 阶段 progress）+ 「一键准备 / 重新准备」按钮（运行中 disabled；调 `tensorfold_prepare`，完成后重拉 status 并重渲染卡片）；
-   - ② 行仅显示状态与提示「用卡片『下载』按钮下载主权重」（弹窗不重复下载按钮）；
-   - 只读参数行：展示清单 `vllm_env` 的 `KEY=VALUE`（join `' · '`）+ 提示「参数统一由远程 model.json 配置；改清单后刷新生效；CONTEXT/POOL_TOKENS/PARALLEL/DRAFTS/KV_SPLIT 改动需重新一键准备」；
-   - 互斥：`S().runningModelId && !== modelId` 时显示提示 + 「停止当前模型」按钮（走现有 `stop_model` 流程）；
-   - 日志提示：`日志写入统一 JSONL（设置 → 运行日志）`。
-5. `handleTauriEvent` 新增 `tensorfold-prepare` 分支（更新 `S()` + 弹窗步骤/进度 + `model-log` 最近行）；订阅 `image-push-progress` / `model-sync-progress` / `download-*` 时同步更新弹窗状态；`model-started` / `model-stopped` 刷新卡片与 status。
-6. `web/i18n.js` 补 EN 词条；`web/types.d.ts` 补 `tensorfoldStatus` / `tensorfold-prepare` payload 类型；`pnpm typecheck` 必须通过。样式不新增全局 reset，不改 `index.html` 的 nav / routes（只加全局事件转发）。
+4. 「启动」按钮阶段状态（`S().startStatusText[modelId]`，切页/重进 `renderModelTable` 时恢复）：
+   - `检测准备状态...` → `准备中...` → `准备 <步骤>...`（步骤：预检/镜像/主权重/Engram/资产/就绪）→ `启动中...` → `已启动`；
+   - 自动准备期间按事件刷新：`tensorfold-prepare`（step/phase → 阶段文案）、`image-push-progress`（`同步镜像 N%`）、`model-sync-progress`（`detail`，如 `主权重 · 45%`）、`download-progress`（Engram 下载 `下载 N%`；完成后回到当前步骤文案）；`start_model` 期间沿用 `model-pull-progress`（如有）；
+   - 自动准备结束（成功/失败）清理 `downloadingModels[modelId]` 与阶段文本；成功由 `model-started` 事件接管，失败 toast `启动失败: <原因>` 并恢复可点「启动」。
+5. `handleTauriEvent`：`tensorfold-prepare` / `image-push-progress` / `model-sync-progress` / `download-progress` 驱动上述按钮状态；`model-started` / `model-stopped` 刷新卡片与 status；不再有弹窗/步骤列表渲染。
+6. `web/i18n.js` 补 EN 词条；`web/types.d.ts` 补 `tensorfoldStatus` / `startStatusText` 类型并移除 `tensorfoldPrepare`；`pnpm typecheck` 必须通过。样式不新增全局 reset，不改 `index.html` 的 nav / routes（只加全局事件转发）。
 
 ### 4.7 设置页双轨配置（`web/views/settings.js` + `crates/adm-core/src/common/types.rs`）
 
@@ -346,7 +341,7 @@ docker run --rm --entrypoint tf-dsv41 "tensorfold-dsv41:dsv41-mul1-tp2-$HASH" --
 | 0 预检 | 总是执行 | 节点：`mn.nodes.len() >= 2` 且 `nodes[1]` 非 self 且 SSH `echo OK` 成功；本机/worker `docker info`、`nvidia-smi -L` 成功；磁盘可用（head 父目录 / worker `$HOME` 的 `df`）不足 600 / 300 GiB 记 WARN 不失败；调用 §5.5 链路探测并写日志（双轨/单轨降级只 WARN，不阻断准备；链路失败也不阻断 prepare，仅启动时强制） |
 | 1 镜像 | 本机 `docker image inspect <engine_image>` 成功（worker 是否一致由同步段处理） | 本机缺失 → Err「镜像 <image> 不存在：请先在本机执行 scripts/docker/dsv41-tensorfold/build-image.sh（§3.4）」；worker 缺失或镜像 ID/ident 与本机不同 → `docker save <image> \| ssh worker docker load`（流式转发，`image-push-progress` 事件：`ip` / `phase` / `percent` / `detail`），随后 worker `docker image inspect` 复核 |
 | 2 权重 | `<data>/models/<model_id>` 通过校验 + worker `<node.model_dir>/<model_id>/.done` 存在且大小一致（可选抽样） | 本地缺文件 → Err「请先下载模型」；本地量化校验失败 → Err；worker 未就绪 → `rsync -a --delete <local>/ <worker>:<remote>/`（`model-sync-progress`），完成后校验 `.done` 存在（必要时从本地补同步） |
-| 3 Engram | `engram-l1-r{0,1}of2.bin` + `engram-l14-r{0,1}of2.bin` 在本机 r0 目录与 worker r1 目录均存在且非空 | staging `<data>/tensorfold/cache/engram-src-<rev8>/` 缺文件 → 复用 hfd 下载（`hf-mirror`/代理/续传/进度；从 `deepseek-ai/DeepSeek-V4.1-Flash-1214@rev` include 4 文件）；校验两 shard 字节数（不符报错并提示删 staging 重下）；r0 打包到 `…/engram-<rev8>-r0/`；r1 打包到 `…/engram-<rev8>-r1-stage/` → rsync 到 worker `~/.cache/dsv41-tensorfold/engram-<rev8>-r1/` → 删 staging |
+| 3 Engram | `engram-l1-r{0,1}of2.bin` + `engram-l14-r{0,1}of2.bin` 在本机 r0 目录与 worker r1 目录均存在且非空 | staging `<data>/tensorfold/cache/engram-src-<rev8>/` 缺文件 → 复用 hfd 下载（`hf-mirror`/代理/续传/进度；从 `deepseek-ai/DeepSeek-V4.1-Flash-1214@rev` include 4 文件）；校验两 shard 字节数：缓存中大小不符的残留自动自愈（有 `.aria2` 控制文件则保留给 hfd 断点续传；无控制文件或 0 字节则删除重下；孤立 `.aria2` 一并清理），下载后仍不符则清理损坏分片并自动重下（共 2 次尝试），仍失败才报错；r0 打包到 `…/engram-<rev8>-r0/`；r1 打包到 `…/engram-<rev8>-r1-stage/` → rsync 到 worker `~/.cache/dsv41-tensorfold/engram-<rev8>-r1/` → 删 staging |
 | 4 资产 | assets 目录含 `engram-token-map.bin`、`rope.bin`（字节数 = `16+2*(C+2048)*64*4`）、`sigs.json`、`aot/aot.json`，且 worker 对应目录一致（大小 / 抽样） | 缓存拉取参考树到 `<data>/tensorfold/refs/`（git fetch 指定 rev，失败报错并提示联网/代理）；依次执行 §3.2 四条命令（容器 `--network none`，compile `--gpus all`，`--user uid:gid`）；断言产物非空；rsync assets → worker |
 | 5 指纹 | 指纹文件内容 == 当前计算指纹 | 计算并原子写入 `<data>/tensorfold/state/prepared`（tmp + rename）；`ready` 状态随之成立 |
 
@@ -354,7 +349,7 @@ docker run --rm --entrypoint tf-dsv41 "tensorfold-dsv41:dsv41-mul1-tp2-$HASH" --
 
 ### 5.3 启动（`start_tensorfold_dual_node`）
 
-1. `state.try_begin_start()` + `StartGuard`；`running_process` 为空；`tensorfold_busy` 为空；读 `mn = Settings.multi_node_args`（校验 2 节点、`nodes[0].is_self`）+ 解析 `vllm_env` + `engine_image`（缺失报错）；校验 `PORT != dist_init_port`；`prepared` 指纹一致（不一致 → Err「请先在准备弹窗执行一键准备」）。
+1. `state.try_begin_start()` + `StartGuard`；`running_process` 为空；`tensorfold_busy` 为空；读 `mn = Settings.multi_node_args`（校验 2 节点、`nodes[0].is_self`）+ 解析 `vllm_env` + `engine_image`（缺失报错）；校验 `PORT != dist_init_port`；`prepared` 指纹一致（不一致 → Err「启动前准备未完成（prepared 指纹未就绪或不匹配），请重新点击「启动」自动准备」）。
 2. 镜像预检：本机 + worker `docker image inspect <image>` 必须存在（不拉取）。
 3. 写/同步小文件：内嵌 seccomp → head state 目录 + scp 到 worker state（chmod 600）；rank-secret 不存在则生成（32 随机字节 base64，mode 600）+ scp 到 worker + chmod 700 目录；vision 内嵌文件写到 `<data>/tensorfold/vision/`（`VISION_ON_WORKER=1` 时同步 worker）。
 4. 链路探测（§5.5，默认双轨；读 `mn.dual_rail`）→ 得 head/worker 源地址、主网卡、HCA 列表（主轨 + 探活后的第二轨）与 GID index；`TF_TP_MASTER` = head 源地址（`FABRIC_PEER` 非空时以它作为对端起始地址参与探测）；第二轨不可达 WARN 并降级单轨（不阻断启动）。
@@ -444,7 +439,7 @@ spawn tokio 任务（句柄 `AbortHandle` 存 `AppState.tensorfold_watchdog`）�
 | `tensorfold_busy` 占用 | prepare / start / download_model 返回冲突错误「双机准备进行中，请稍候」 |
 | 模型运行中调 prepare | Err「请先停止当前模型再准备」 |
 | 清单找不到模型条目 / `vllm_env` 非法（未知 KEY、冲突、越界） | Err（信息含 KEY 与约束），不执行任何步骤 |
-| `prepared` 指纹不匹配 | `start` Err「请先在准备弹窗执行一键准备」（UI 状态显示未就绪） |
+| `prepared` 指纹不匹配 | `start` Err「启动前准备未完成（prepared 指纹未就绪或不匹配），请重新点击「启动」自动准备」（卡片「启动」自动准备已覆盖，正常不出现） |
 | 镜像/权重/Engram/资产缺失 | prepare 对应步骤 Err，给出可操作提示（见 §5.2），已通过步骤保留 |
 | 内存准入不足 | start Err（提示停其它容器 / `POOL_TOKENS` / `VISION_ON_WORKER`），无残留容器 |
 | rank1 / rank0 启动失败或早退 / 就绪超时 | 全量回滚（两 rank + vision + 看门狗），Err 含容器日志尾部（≤50 行） |
@@ -460,9 +455,9 @@ spawn tokio 任务（句柄 `AbortHandle` 存 `AppState.tensorfold_watchdog`）�
 
 ## 7. 测试与验收
 
-**单测（`cargo test --workspace`）**：`parse_params`（默认值、每白名单 KEY 覆盖、非法值、未知 KEY、透传 KEY、白名单派生 env 冲突、重复 KEY）；`build_engine_env`（固定基线包含 §3.3 所列关键键、派生 env 随参数变化、`DRAFT_CHAIN` 随 `PARALLEL`、`ADAPT_BYPASS` 随 `EXPERT_TOPP`、vision env 仅 `VISION=1`、`extra_env` 解析与低优先级覆盖 WARN）；`prepared_fingerprint`（`CONTEXT/POOL_TOKENS/PARALLEL/DRAFTS/KV_SPLIT` 变化必变）；链路探测纯函数（`parse_route_get`、IPv4-mapped GID 匹配、`parse_rails` 同子网 + twin 配对去重、`parse_rail_info`、`twin_of`）；`dgx_deploy`（`netplan_yaml` 单/双网口且单网口与旧格式一致、`validate_rail2_ip` 各非法分支、`twin_of`、`parse_up_ifaces` 既有用例）；路由/权限拒绝不吞错。
+**单测（`cargo test --workspace`）**：`parse_params`（默认值、每白名单 KEY 覆盖、非法值、未知 KEY、透传 KEY、白名单派生 env 冲突、重复 KEY）；`build_engine_env`（固定基线包含 §3.3 所列关键键、派生 env 随参数变化、`DRAFT_CHAIN` 随 `PARALLEL`、`ADAPT_BYPASS` 随 `EXPERT_TOPP`、vision env 仅 `VISION=1`、`extra_env` 解析与低优先级覆盖 WARN）；`prepared_fingerprint`（`CONTEXT/POOL_TOKENS/PARALLEL/DRAFTS/KV_SPLIT` 变化必变）；链路探测纯函数（`parse_route_get`、IPv4-mapped GID 匹配、`parse_rails` 同子网 + twin 配对去重、`parse_rail_info`、`twin_of`）；Engram 源缓存自愈（`check_and_heal_engram_src_with`：截断且无 `.aria2` 清理、有 `.aria2` 保留续传、孤立 `.aria2`/0 字节清理、元数据与字节数齐全才 ready）；`dgx_deploy`（`netplan_yaml` 单/双网口且单网口与旧格式一致、`validate_rail2_ip` 各非法分支、`twin_of`、`parse_up_ifaces` 既有用例）；路由/权限拒绝不吞错。
 
-**前端**：`pnpm typecheck` 通过；设置页双轨开关/第二轨 IP 回填默认（旧配置缺失字段 → 勾选 + `192.168.178.11/12`）、保存后 `config.json` 含 `dual_rail/rail2_ip_a/rail2_ip_b`、取消勾选时输入框禁用；卡片无「准备」按钮；点「启动」时全量检测准备逻辑，未就绪不发 `start_model` 并弹缺失项提示弹窗（可打开准备弹窗）；弹窗步骤/进度随 `tensorfold-prepare` 更新；切页重进状态恢复；无新路由/导航（`git diff web/index.html` 仅事件转发行）。
+**前端**：`pnpm typecheck` 通过；设置页双轨开关/第二轨 IP 回填默认（旧配置缺失字段 → 勾选 + `192.168.178.11/12`）、保存后 `config.json` 含 `dual_rail/rail2_ip_a/rail2_ip_b`、取消勾选时输入框禁用；卡片无「准备」按钮、无准备/启动前检查弹窗；点「启动」时全量检测准备逻辑，未完成项直接执行 `tensorfold_prepare` 后自动继续 `start_model`；「启动」按钮显示阶段文本（检测准备状态... / 准备 <步骤>... / 同步镜像 N% / 下载 N% / 启动中...），进度随 `tensorfold-prepare` / `image-push-progress` / `model-sync-progress` / `download-progress` 更新；切页重进状态恢复；失败仅 toast（`启动失败: ...`）；无新路由/导航（`git diff web/index.html` 仅事件转发行）。
 
 **实机（head + worker）**：先在 head 本地执行 `build-image.sh` 构建出 `tensorfold-dsv41:dsv41-mul1-tp2-<hash12>`（`tf.hash` 一致、`--help` 自检通过、不推 registry），prepare 步骤 1 识别本机已有镜像并仅向 worker `docker save/load` 同步（二跑 skip）；`dgx_deploy` 开启双轨后两台各出现主轨 + 第二轨 IP 且 `40-cx7.yaml` 含两个 ethernet 条目，重跑 step3 跳过；`dual_rail=false` 时只配主轨；已部署单轨机器重跑一键部署完成补配且失败能恢复备份；TensorFold prepare 首跑生成全部产物，二跑所有步骤 `skip`；start 顺序 worker→head、双轨 `NCCL_IB_HCA` 含 2 个 HCA（`link.headRails.len()==2`）、`/v1/models` 200、冒烟通过、`model-started` 事件含 `port`；不配/拔掉第二轨或 `dual_rail=false` 时 WARN 降级单轨仍可启动；stop 后本机/远端无 `adm-tensorfold-*` 容器且 `model-stopped` 发出；缺镜像 / 缺权重 / 端口占用 / 内存不足各场景报错符合 §6 且无残留容器；`cargo test --workspace` 全绿。
 
@@ -477,7 +472,7 @@ spawn tokio 任务（句柄 `AbortHandle` 存 `AppState.tensorfold_watchdog`）�
 | T5 | core 准备模块：`tensorfold.rs`（解析 / env 含 extra_env / 指纹 / 双轨 link / status / prepare）+ `AppState` 锁字段 | `crates/adm-core/src/pages/tensorfold.rs`、`pages/mod.rs`、`app_state.rs` | §7 单测通过；实机 prepare 幂等、事件序列正确、双轨探测正确 |
 | T6 | core 启停：`start_tensorfold_dual_node`、日志/存活任务、看门狗、`cleanup_tensorfold_sidecars`；`model_list.rs` 分发与 `stop_model`、`lifecycle.rs` 清理 | `tensorfold.rs`、`model_list.rs`、`lifecycle.rs` | 实机全流程通过；失败场景均回滚且无残留容器 |
 | T7 | RPC 注册：`tensorfold_setup_status` / `tensorfold_prepare` | `crates/adm-server/src/rpc.rs` | `cargo check --workspace`；RPC 参数/返回 camelCase 与 §4.4 一致；`cargo test --workspace` 全绿 |
-| T8 | 前端：卡片准备入口 + 弹窗 + 事件处理 + i18n + 类型（仅 `index.html` 事件转发） | `web/views/model_list.js`、`web/index.html`、`web/i18n.js`、`web/types.d.ts` | 按 §4.6 与 §7 前端验收，`pnpm typecheck` 通过 |
+| T8 | 前端：卡片「启动」自动准备 + 按钮阶段状态 + 事件处理 + i18n + 类型（仅 `index.html` 事件转发） | `web/views/model_list.js`、`web/index.html`、`web/i18n.js`、`web/types.d.ts` | 按 §4.6 与 §7 前端验收，`pnpm typecheck` 通过 |
 | T9 | 文档同步：spec 命令/事件/进度；`doc/web-cli.md` 运维；`doc/dgx-direct-zero-deploy-plan.md` 记录双轨扩展；`AGENTS.md` 事件表/引擎分发/文档表 | `doc/web-cli-implementation-spec.md`、`doc/web-cli.md`、`doc/dgx-direct-zero-deploy-plan.md`、`AGENTS.md` | 契约文档与实现一致 |
 | T10 | 实机联调验收：双轨一键部署 + 补配 → prepare → start → 双轨/单轨降级验证 → 冒烟 → stop → 二次启动；记录内存/磁盘/性能与故障场景 | — | §7 实机项全部通过 |
 
@@ -492,3 +487,4 @@ spawn tokio 任务（句柄 `AbortHandle` 存 `AppState.tensorfold_watchdog`）�
 | 2026-12-16 | 审核修订（D3 恢复）：**默认双轨 RoCEv2**——设置页「DGX直连配置」新增「双轨 RoCEv2」配置（`multi_node_args.dual_rail` 默认 `true`、`rail2_ip_a=192.168.178.11`、`rail2_ip_b=192.168.178.12`）；`dgx_deploy` step2/3/4 扩展为配两个 PCIe twin 网口（`.adm-bak` 备份回滚、`need_netplan` 双口/实时 IP 幂等检查、已部署单轨机器重跑一键部署补配、第二轨 ping 不通仅 WARN）；§5.5 恢复上游 `rails()`/`probe_rails()` 双轨探测与单轨降级；补写 `extra_env` 注入规则；新增 §4.7 / §5.7，任务重排为 T1–T10 |
 | 2026-12-16 | **推理引擎镜像改为本地先构建**：新增 §3.4（推荐在 head 本地执行 `build-image.sh`，不依赖 registry；手工等价 `docker build` 命令；`tf.hash` / `--help` 自检；x86 跨架构与 `--save`/`docker load` 备份路径；与 `prepare` 步骤 1 衔接）；D2、§5.2 步骤 1 报错、§7 实机项、T2 验收同步改为本地构建口径 |
 | 2026-12-16 | **实现落地（T1–T9）**：`doc/model.json` 追加 §4.1 条目（`engine_image` 使用 `v1214` 默认 hash `c2340e605303`）；`scripts/docker/dsv41-tensorfold/` 本地构建脚本与上游静态资源入库；`MultiNodeArgs` 三字段与设置页双轨组、`dgx_deploy` 双轨扩展、`pages/tensorfold.rs`、RPC 38→40、前端准备弹窗与事件转发、契约/运维/Agent 文档同步完成；`cargo test --workspace` 与 `pnpm typecheck` 全绿。实机联调（T10）另行在 head+worker 上执行 |
+| 2026-12-17 | **交互简化**：取消「准备弹窗」与「启动前检查未通过」提示弹窗；点「启动」时未完成准备步骤直接自动执行 `tensorfold_prepare` 后继续 `start_model`，阶段/进度显示在「启动」按钮上（`S().startStatusText`），不可自动完成的错误仅 toast；§4.6 / §5.3 / §6 / §7 同步 |
