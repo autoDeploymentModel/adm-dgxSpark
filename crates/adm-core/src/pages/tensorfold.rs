@@ -3328,20 +3328,21 @@ async fn prepare_step3_engram(
 // ===== 资产脚本与参考树（二进制内嵌，不走网络下载）=====
 
 /// 内嵌参考树/工具落盘：`<data>/tensorfold/refs/{tf-<rev8>,tools-<rev8>}`。
-/// 来源 `tensorfold_ref_bundle::REF_BUNDLE_FILES`（TensorFold c464617 + recipe 391d 三个补丁 +
-/// triton_fill/dsv41_rope_tables/dsv41_triton_options），已用 SHA256SUMS 校验。
-/// 取代旧流程对 GitHub 的 git fetch（国内网络下会卡死并触发补丁应用失败）。
-/// 内嵌参考树/工具落盘：<data>/tensorfold/refs/{tf-<rev8>,tools-<rev8>}。
-/// 来源 tensorfold_ref_bundle::REF_BUNDLE_FILES（TensorFold c464617 + recipe 391d 三个补丁 + 资产脚本工具），
-/// 经 SHA256SUMS 逐条校验；取代旧流程对 GitHub 的 git fetch。
+/// 来源 `tensorfold_ref_bundle::REF_BUNDLE_FILES`（TensorFold c464617 + recipe 391d 三个补丁后的完整源码
+/// + recipe `engine/zig/tools/zig` 完整脚本树），经 SHA256SUMS 逐条校验；
+/// 以 bundle 清单哈希戳 `refs/bundle.stamp` 判断已落盘内容是否与当前二进制一致（升级后自动重落）。
 fn materialize_ref_bundle(layout: &TensorfoldLayout, ctx: &Arc<Ctx>, model_id: &str) -> Result<PathBuf, AppError> {
     let tf_dir = layout.tf_ref_dir();
     let tools_dir = layout.tools_ref_dir();
     let marker = tf_dir.join("src/tensorfold/families/deepseek_v41/cuda/rope.py");
     let tools_ok = tools_dir.join("triton_fill.py").is_file()
-        && tools_dir.join("dsv41_rope_tables.py").is_file()
-        && tools_dir.join("dsv41_triton_options.json").is_file();
-    if marker.is_file() && tools_ok {
+        && tools_dir.join("dsv41_triton/dsv41_zig_triton/stream_rb.py").is_file()
+        && tools_dir.join("dsv41_m1_capture.py").is_file();
+    let want_stamp = ref_bundle_manifest_hash();
+    let stamp_ok = std::fs::read_to_string(layout.refs_dir.join("bundle.stamp"))
+        .map(|s| s.trim() == want_stamp)
+        .unwrap_or(false);
+    if marker.is_file() && tools_ok && stamp_ok {
         return Ok(tf_dir);
     }
     let checked = materialize_ref_bundle_files(layout)?;
@@ -3357,6 +3358,16 @@ fn materialize_ref_bundle(layout: &TensorfoldLayout, ctx: &Arc<Ctx>, model_id: &
         ),
     );
     Ok(tf_dir)
+}
+
+/// 内嵌 bundle 清单（SHA256SUMS）内容哈希前 16 位：用作落盘版本戳。
+fn ref_bundle_manifest_hash() -> String {
+    let sums: &[u8] = crate::pages::tensorfold_ref_bundle::REF_BUNDLE_FILES
+        .iter()
+        .find(|(rel, _)| *rel == "SHA256SUMS")
+        .map(|(_, b)| *b)
+        .unwrap_or(&[]);
+    hex64(&Sha256::digest(sums))[..16].to_string()
 }
 
 /// 内嵌参考树/工具直接落盘（纯文件操作，无 Ctx 可用时也不写日志；供测试与 prepare 调用）。
@@ -3410,6 +3421,7 @@ fn materialize_ref_bundle_files(layout: &TensorfoldLayout) -> Result<usize, AppE
     std::fs::create_dir_all(&tools_dir)?;
     copy_dir_all(&extracted_tools, &tools_dir)?;
     let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::write(layout.refs_dir.join("bundle.stamp"), ref_bundle_manifest_hash())?;
     Ok(checked)
 }
 
@@ -3450,6 +3462,21 @@ async fn prepare_step4_assets(
     let uid_gid = local_uid_gid().await?;
     std::fs::create_dir_all(&layout.assets_dir)?;
     std::fs::create_dir_all(layout.assets_dir.join("aot"))?;
+    // 参考树/工具版本戳：升级内嵌 bundle 后清掉由旧参考树派生的资产（sigs.json / rope.bin / AOT），
+    // 避免复用旧 sigs.json（例如缺 dsv41_triton 自研 kernel 导致 aot-needs 报 NoKernel）。
+    let bundle_stamp = ref_bundle_manifest_hash();
+    let stamp_ok = std::fs::read_to_string(layout.assets_dir.join("ref-bundle.stamp"))
+        .map(|s| s.trim() == bundle_stamp)
+        .unwrap_or(false);
+    if !stamp_ok {
+        let _ = std::fs::remove_file(layout.assets_dir.join("rope.bin"));
+        let _ = std::fs::remove_file(layout.assets_dir.join("sigs.json"));
+        let _ = std::fs::remove_file(layout.assets_dir.join("needs-r0.json"));
+        let _ = std::fs::remove_file(layout.assets_dir.join("needs-r1.json"));
+        let _ = std::fs::remove_dir_all(layout.assets_dir.join("aot"));
+        std::fs::create_dir_all(layout.assets_dir.join("aot"))?;
+        std::fs::write(layout.assets_dir.join("ref-bundle.stamp"), &bundle_stamp)?;
+    }
     let tf_ref = materialize_ref_bundle(layout, ctx, model_id)?;
     let tools_ref = layout.tools_ref_dir();
     let model_dir_s = layout.model_dir.to_string_lossy().to_string();
@@ -5727,6 +5754,9 @@ mod tests {
         assert!(layout.tf_ref_dir().join("src/tensorfold/families/deepseek_v41/cuda/rope.py").is_file());
         assert!(layout.tools_ref_dir().join("triton_fill.py").is_file());
         assert!(layout.tools_ref_dir().join("dsv41_triton_options.json").is_file());
+        assert!(layout.tools_ref_dir().join("dsv41_triton/dsv41_zig_triton/stream_rb.py").is_file());
+        assert!(layout.tools_ref_dir().join("dsv41_m1_capture.py").is_file());
+        assert!(layout.refs_dir.join("bundle.stamp").is_file());
         assert!(!layout.refs_dir.join("bundle.extract.tmp").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
