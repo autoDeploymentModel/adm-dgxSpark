@@ -284,7 +284,7 @@ const template = `
           <div class="param-group-title">${_t("基础参数")}</div>
           <div class="param-row">
             <div class="param-label">${_t("最大上下文长度")}<div class="param-key">--max-model-len</div></div>
-            <div class="param-input"><select id="ctx_size"><option value="262144">256K</option><option value="524288" selected>512K</option><option value="1048576">1M</option></select><div class="param-desc">${_t("模型最大上下文长度，默认 512K")}</div></div>
+            <div class="param-input"><select id="ctx_size"><option value="262144">256K</option><option value="524288" selected>512K</option><option value="786432">768K</option><option value="1048576">1M</option></select><div class="param-desc">${_t("模型最大上下文长度，默认 512K")}</div></div>
           </div>
           <div class="param-row">
             <div class="param-label">${_t("共享内存")}<div class="param-key">--shm-size</div></div>
@@ -548,7 +548,7 @@ const template = `
 </div>
 `;
 
-const CTX_SIZE_OPTIONS = [262144, 524288, 1048576];
+const CTX_SIZE_OPTIONS = [262144, 524288, 786432, 1048576];
 const DEFAULT_CTX_SIZE = 524288;
 
 function normalizeCtxSize(v) {

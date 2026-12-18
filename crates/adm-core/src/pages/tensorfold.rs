@@ -46,6 +46,9 @@ const VISION_PORT: u16 = 18950;
 const WAIT_TIMEOUT: Duration = Duration::from_secs(2400);
 const VISION_WAIT: Duration = Duration::from_secs(300);
 const MIN_AVAIL_WAIT_S: u64 = 120;
+const WATCHDOG_TICK: Duration = Duration::from_millis(500);
+const WATCHDOG_WORKER_POLL: Duration = Duration::from_secs(2);
+const WATCHDOG_WORKER_STALE: Duration = Duration::from_secs(10);
 /// 连续探测失败上限（SSH / docker）：超过即按探测失败处理，避免吞错空等超时
 const PROBE_FAIL_LIMIT: u32 = 3;
 const IMAGE_IDENT_FMT: &str =
@@ -277,9 +280,9 @@ impl Default for TensorfoldParams {
             served_name: String::new(),
             fabric_peer: String::new(),
             min_avail_gib: 110.0,
-            memguard_gib: 2.0,
+            memguard_gib: 1.0,
             memguard_hold_s: 4,
-            memguard_hard_gib: 1.0,
+            memguard_hard_gib: 0.5,
             floor_gib: 3.5,
             floor_hard_gib: 2.0,
             serve_dip_gib: 2.0,
@@ -4304,6 +4307,104 @@ fn rank0_command(params: &TensorfoldParams, model_id: &str) -> Vec<String> {
     c
 }
 
+#[derive(Debug, Clone, Copy)]
+struct MemGuardPolicy {
+    warn_gib: f64,
+    hold_s: f64,
+    hard_gib: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum MemGuardEvent {
+    Ok,
+    Recovered {
+        low_for_s: f64,
+        lowest_gib: f64,
+    },
+    Trigger {
+        hard: bool,
+    },
+}
+
+#[derive(Debug, Default)]
+struct MemGuardState {
+    low_since: Option<f64>,
+    low_min: f64,
+    head_hard_streak: u32,
+    worker_hard_streak: u32,
+}
+
+impl MemGuardState {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn observe(
+        &mut self,
+        now_s: f64,
+        head_gib: f64,
+        worker_gib: Option<f64>,
+        worker_new: bool,
+        policy: &MemGuardPolicy,
+    ) -> MemGuardEvent {
+        if head_gib < policy.hard_gib {
+            self.head_hard_streak = self.head_hard_streak.saturating_add(1);
+        } else {
+            self.head_hard_streak = 0;
+        }
+        if worker_new {
+            match worker_gib {
+                Some(w) if w < policy.hard_gib => {
+                    self.worker_hard_streak = self.worker_hard_streak.saturating_add(1);
+                }
+                _ => self.worker_hard_streak = 0,
+            }
+        }
+        if self.head_hard_streak >= 2 || self.worker_hard_streak >= 2 {
+            self.reset();
+            return MemGuardEvent::Trigger { hard: true };
+        }
+        let lowest = match worker_gib {
+            Some(w) => head_gib.min(w),
+            None => head_gib,
+        };
+        let warn_hit = head_gib < policy.warn_gib
+            || worker_gib.map(|w| w < policy.warn_gib).unwrap_or(false);
+        if warn_hit {
+            match self.low_since {
+                Some(t) => {
+                    if lowest < self.low_min {
+                        self.low_min = lowest;
+                    }
+                    if now_s - t >= policy.hold_s {
+                        self.reset();
+                        return MemGuardEvent::Trigger { hard: false };
+                    }
+                }
+                None => {
+                    self.low_since = Some(now_s);
+                    self.low_min = lowest;
+                }
+            }
+            MemGuardEvent::Ok
+        } else if let Some(t) = self.low_since.take() {
+            let low_for_s = (now_s - t).max(0.0);
+            let lowest_gib = std::mem::take(&mut self.low_min);
+            MemGuardEvent::Recovered {
+                low_for_s,
+                lowest_gib,
+            }
+        } else {
+            MemGuardEvent::Ok
+        }
+    }
+}
+
+fn fmt_worker_gib(v: Option<f64>) -> String {
+    v.map(|w| format!("{:.2}", w))
+        .unwrap_or_else(|| "-".to_string())
+}
+
 fn spawn_watchdog(
     app: &Arc<Ctx>,
     model_id: &str,
@@ -4328,51 +4429,113 @@ fn spawn_watchdog(
     let warn_gib = params.memguard_gib;
     let hold_s = params.memguard_hold_s.max(1);
     let hard_gib = params.memguard_hard_gib;
+    let policy = MemGuardPolicy {
+        warn_gib,
+        hold_s: hold_s as f64,
+        hard_gib,
+    };
     let handle = tokio::spawn(async move {
         let key_ref = key_c.as_deref();
-        let mut low_since: Option<std::time::Instant> = None;
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<f64>(4);
+        let node_w = node_c.clone();
+        let key_w = key_c.clone();
+        let worker_task = tokio::spawn(async move {
+            let key_ref = key_w.as_deref();
+            loop {
+                if let Ok(v) = worker_mem_available_gib(&node_w, key_ref).await {
+                    if tx.send(v).await.is_err() {
+                        break;
+                    }
+                }
+                tokio::time::sleep(WATCHDOG_WORKER_POLL).await;
+            }
+        });
+        struct AbortOnDrop(tokio::task::AbortHandle);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let _worker_abort = AbortOnDrop(worker_task.abort_handle());
+
+        let mut state = MemGuardState::default();
+        let mut worker_last: Option<(f64, std::time::Instant)> = None;
+        let start = std::time::Instant::now();
+        let mut tick = tokio::time::interval(WATCHDOG_TICK);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut rx_open = true;
         loop {
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            let mut worker_new = false;
+            tokio::select! {
+                _ = tick.tick() => {}
+                v = rx.recv(), if rx_open => {
+                    match v {
+                        Some(v) => {
+                            worker_last = Some((v, std::time::Instant::now()));
+                            worker_new = true;
+                        }
+                        None => {
+                            rx_open = false;
+                            continue;
+                        }
+                    }
+                }
+            }
             let Some(head_v) = head_mem_available_gib() else {
                 continue;
             };
-            let worker_v = worker_mem_available_gib(&node_c, key_ref).await.ok();
-            let hard_hit = head_v < hard_gib || worker_v.map(|w| w < hard_gib).unwrap_or(false);
-            let warn_hit = head_v < warn_gib || worker_v.map(|w| w < warn_gib).unwrap_or(false);
-            let mut trigger = hard_hit;
-            if !trigger && warn_hit {
-                match low_since {
-                    Some(t) if t.elapsed() >= Duration::from_secs(hold_s) => trigger = true,
-                    Some(_) => {}
-                    None => low_since = Some(std::time::Instant::now()),
+            let worker_v = worker_last
+                .filter(|(_, at)| at.elapsed() <= WATCHDOG_WORKER_STALE)
+                .map(|(v, _)| v);
+            let explicit_worker_new = worker_new && worker_v.is_some();
+            let now_s = start.elapsed().as_secs_f64();
+            match state.observe(now_s, head_v, worker_v, explicit_worker_new, &policy) {
+                MemGuardEvent::Ok => {}
+                MemGuardEvent::Recovered {
+                    low_for_s,
+                    lowest_gib,
+                } => {
+                    let wv = fmt_worker_gib(worker_v);
+                    let msg = format!(
+                        "内存看门狗：可用内存曾低于软门槛 {} GiB，持续 {:.1}s 后回升（最低 {:.2} GiB；当前 head {:.2} / worker {} GiB），不停止容器",
+                        warn_gib, low_for_s, lowest_gib, head_v, wv
+                    );
+                    logger::write_log("WARN", "TENSORFOLD", &format!("[{}] {}", mid, msg));
+                    logger::model_log(&app_c, &mid, "WARN", "TENSORFOLD", &msg, "stderr");
                 }
-            } else if !warn_hit {
-                low_since = None;
-            }
-            if trigger {
-                let wv = worker_v
-                    .map(|w| format!("{:.2}", w))
-                    .unwrap_or_else(|| "-".to_string());
-                let msg = format!(
-                    "内存看门狗触发：可用内存过低（head {:.2} GiB / worker {} GiB；warn={} hold={}s hard={}）→ 停止两 rank 容器",
-                    head_v, wv, warn_gib, hold_s, hard_gib
-                );
-                logger::write_log("ERROR", "TENSORFOLD", &format!("[{}] {}", mid, msg));
-                logger::model_log(&app_c, &mid, "ERROR", "TENSORFOLD", &msg, "stderr");
-                let _ = crate::common::utils::platform::docker_cmd_tokio()
-                    .args(["stop", &rank0_c])
-                    .output()
+                MemGuardEvent::Trigger { hard } => {
+                    let wv = fmt_worker_gib(worker_v);
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(10),
+                        crate::common::utils::platform::docker_cmd_tokio()
+                            .args(["kill", &rank0_c])
+                            .output(),
+                    )
                     .await;
-                let _ = ssh_run(
-                    &node_c.ip,
-                    &node_c.ssh_user,
-                    node_c.ssh_port,
-                    key_ref,
-                    &format!("{} stop {}", dk_c, sh_quote(&rank1_c)),
-                    Duration::from_secs(30),
-                )
-                .await;
-                break;
+                    let _ = ssh_run(
+                        &node_c.ip,
+                        &node_c.ssh_user,
+                        node_c.ssh_port,
+                        key_ref,
+                        &format!("{} kill {}", dk_c, sh_quote(&rank1_c)),
+                        Duration::from_secs(10),
+                    )
+                    .await;
+                    let msg = if hard {
+                        format!(
+                            "内存看门狗触发：可用内存低于硬门槛（head {:.2} GiB / worker {} GiB；hard={} 连续 2 次采样）→ docker kill 两 rank 容器",
+                            head_v, wv, hard_gib
+                        )
+                    } else {
+                        format!(
+                            "内存看门狗触发：可用内存低于软门槛持续 {}s（head {:.2} GiB / worker {} GiB；warn={} hard={}）→ docker kill 两 rank 容器",
+                            hold_s, head_v, wv, warn_gib, hard_gib
+                        )
+                    };
+                    logger::write_log("ERROR", "TENSORFOLD", &format!("[{}] {}", mid, msg));
+                    logger::model_log(&app_c, &mid, "ERROR", "TENSORFOLD", &msg, "stderr");
+                    break;
+                }
             }
         }
     });
@@ -5765,9 +5928,9 @@ mod tests {
         assert_eq!(p.served_name, "");
         assert_eq!(p.fabric_peer, "");
         assert_eq!(p.min_avail_gib, 110.0);
-        assert_eq!(p.memguard_gib, 2.0);
+        assert_eq!(p.memguard_gib, 1.0);
         assert_eq!(p.memguard_hold_s, 4);
-        assert_eq!(p.memguard_hard_gib, 1.0);
+        assert_eq!(p.memguard_hard_gib, 0.5);
         assert_eq!(p.floor_gib, 3.5);
         assert_eq!(p.floor_hard_gib, 2.0);
         assert_eq!(p.serve_dip_gib, 2.0);
@@ -6225,6 +6388,106 @@ mod tests {
             Some(100.5)
         );
         assert_eq!(parse_mem_available_gib("MemTotal: 1 kB"), None);
+    }
+
+    #[test]
+    fn watchdog_defaults_stay_below_engine_floor() {
+        let p = parse_params(&[]).unwrap();
+        assert!(p.memguard_gib > 0.0);
+        assert!(p.memguard_hard_gib < p.memguard_gib);
+        assert!(p.memguard_gib < p.floor_hard_gib);
+    }
+
+    #[test]
+    fn memguard_ignores_normal_serving_dip() {
+        let policy = MemGuardPolicy {
+            warn_gib: 1.0,
+            hold_s: 4.0,
+            hard_gib: 0.5,
+        };
+        let mut st = MemGuardState::default();
+        assert_eq!(st.observe(0.0, 3.42, Some(5.2), true, &policy), MemGuardEvent::Ok);
+        for i in 1..=12 {
+            let t = i as f64 * 0.5;
+            assert_eq!(st.observe(t, 1.97, Some(5.2), false, &policy), MemGuardEvent::Ok);
+        }
+        assert_eq!(st.observe(7.0, 3.42, Some(5.2), true, &policy), MemGuardEvent::Ok);
+    }
+
+    #[test]
+    fn memguard_recovered_dip_resets_timer() {
+        let policy = MemGuardPolicy {
+            warn_gib: 1.0,
+            hold_s: 4.0,
+            hard_gib: 0.5,
+        };
+        let mut st = MemGuardState::default();
+        assert_eq!(st.observe(0.0, 0.9, None, false, &policy), MemGuardEvent::Ok);
+        assert_eq!(st.observe(0.5, 0.8, None, false, &policy), MemGuardEvent::Ok);
+        assert_eq!(st.observe(1.0, 0.85, None, false, &policy), MemGuardEvent::Ok);
+        match st.observe(1.5, 1.5, None, false, &policy) {
+            MemGuardEvent::Recovered {
+                low_for_s,
+                lowest_gib,
+            } => {
+                assert!((low_for_s - 1.5).abs() < 1e-9, "{low_for_s}");
+                assert!((lowest_gib - 0.8).abs() < 1e-9, "{lowest_gib}");
+            }
+            other => panic!("expected Recovered, got {other:?}"),
+        }
+        for i in 0..8 {
+            let t = 2.0 + i as f64 * 0.5;
+            assert_eq!(st.observe(t, 0.9, None, false, &policy), MemGuardEvent::Ok);
+        }
+        assert!(matches!(
+            st.observe(6.0, 0.9, None, false, &policy),
+            MemGuardEvent::Trigger { hard: false }
+        ));
+    }
+
+    #[test]
+    fn memguard_hard_floor_needs_two_samples() {
+        let policy = MemGuardPolicy {
+            warn_gib: 1.0,
+            hold_s: 4.0,
+            hard_gib: 0.5,
+        };
+        let mut st = MemGuardState::default();
+        assert_eq!(st.observe(0.0, 0.4, None, false, &policy), MemGuardEvent::Ok);
+        assert!(matches!(
+            st.observe(0.5, 2.0, None, false, &policy),
+            MemGuardEvent::Recovered { .. }
+        ));
+        assert_eq!(st.observe(1.0, 0.4, None, false, &policy), MemGuardEvent::Ok);
+        assert_eq!(
+            st.observe(1.5, 0.4, None, false, &policy),
+            MemGuardEvent::Trigger { hard: true }
+        );
+        let mut st2 = MemGuardState::default();
+        assert_eq!(st2.observe(0.0, 3.0, Some(0.3), true, &policy), MemGuardEvent::Ok);
+        assert_eq!(st2.observe(0.5, 3.0, Some(0.3), false, &policy), MemGuardEvent::Ok);
+        assert_eq!(
+            st2.observe(2.0, 3.0, Some(0.3), true, &policy),
+            MemGuardEvent::Trigger { hard: true }
+        );
+    }
+
+    #[test]
+    fn memguard_worker_soft_floor_hold() {
+        let policy = MemGuardPolicy {
+            warn_gib: 1.0,
+            hold_s: 4.0,
+            hard_gib: 0.5,
+        };
+        let mut st = MemGuardState::default();
+        assert_eq!(st.observe(0.0, 3.0, Some(0.9), true, &policy), MemGuardEvent::Ok);
+        assert_eq!(st.observe(1.0, 3.0, Some(0.9), false, &policy), MemGuardEvent::Ok);
+        assert_eq!(st.observe(2.0, 3.0, Some(0.9), true, &policy), MemGuardEvent::Ok);
+        assert_eq!(st.observe(3.0, 3.0, Some(0.9), false, &policy), MemGuardEvent::Ok);
+        assert!(matches!(
+            st.observe(4.0, 3.0, Some(0.9), true, &policy),
+            MemGuardEvent::Trigger { hard: false }
+        ));
     }
 
     fn unique_test_dir(tag: &str) -> PathBuf {

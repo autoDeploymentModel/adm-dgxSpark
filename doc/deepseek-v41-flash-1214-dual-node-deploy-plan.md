@@ -18,7 +18,7 @@
 | D3 | 双轨网络 | **默认双轨**：设置页「DGX直连配置」新增「双轨 RoCEv2」配置（`multi_node_args.dual_rail` 默认 `true`、`rail2_ip_a="192.168.178.11"`、`rail2_ip_b="192.168.178.12"`）；扩展 `dgx_deploy` 一键直连：主轨沿用 `192.168.177.11/12/24`，PCIe twin 第二网口配 `rail2_ip_a`/`rail2_ip_b`（同 /24），写进同一份 `/etc/netplan/40-cx7.yaml`（写前备份 `.adm-bak`，已部署单轨机器可幂等补配）；TensorFold 按上游 `rails()` + `probe_rails()` 自动取双轨，第二轨不可达/未配置 → WARN 并降级单轨，不阻断；`dual_rail=false` 时仅单轨 |
 | D4 | Engram 下载 | 优先 **ModelScope 国内镜像**（`deepseek-ai/DeepSeek-V4.1-Flash-1214` @ `master`，文件大小/sha256 与 HF pin 修订 `1589ebaa` 一致）直连下载 4 个文件（`download_with_resume` 断点续传 `.part` + `download-progress` 进度），失败回退 `hfd.sh`（hf-mirror / 代理 / 续传）；落 `<data>/tensorfold/cache/engram-src-<rev8>/` |
 | D5 | 参数 | **全部在模型清单 `vllm_env`**（上游 `config.sh` 同名 `KEY=VALUE`；缺省 = 内置默认 = 上游默认）；不新增 `Settings` / `config.json` 字段、无页面调参 UI |
-| D6 | 看门狗 | Rust 异步任务（本机 + SSH 读 `/proc/meminfo`，超阈值 `docker stop` 两 rank 并记日志） |
+| D6 | 看门狗 | Rust 异步任务（本机 0.5s 采样 + SSH 读 worker `/proc/meminfo`，软/硬门槛触发后 `docker kill` 两 rank 并记日志；软门槛低于引擎 `FLOOR_HARD_GIB`） |
 | D7 | DERISKED 变体 | 不做（不新增清单条目 / 分支） |
 | D8 | 命名 | `engine: "tensorfold"`；`model_id: "DeepSeek-V4.1-Flash-1214"`；容器 `adm-tensorfold-<model_id>-rank-{0,1}` / `adm-tensorfold-<model_id>-vision`；新事件 `tensorfold-prepare` |
 | D9 | 冒烟失败 | 记 WARN 日志，**保持运行**（不回滚） |
@@ -80,7 +80,7 @@
 - **设置页额外环境变量（`multi_node_args.extra_env`）**：每行 `KEY=VALUE`（忽略空行 / `#` 注释；键须 `[A-Z0-9_]` 且长 > 1、值非空，否则忽略并 WARN）先以 `-e KEY=VALUE` 注入两 rank；随后注入本方案固定基线 / 派生 / 每 rank / 清单 `vllm_env` 透传（同名键后者生效，被覆盖的 extra_env 键记 WARN）。用途：`NCCL_DEBUG=TRACE` / `NCCL_SOCKET_NTHREADS=1` 等排查变量。
 - **就绪**：轮询 `GET http://127.0.0.1:<PORT>/v1/models`（5 s 间隔，`WAIT_TIMEOUT=2400s`），同时检查两容器非 Exited/Dead。
 - **冒烟**：`POST /v1/chat/completions` body `{"model":"<SERVED_NAME>","max_tokens":16,"temperature":0,"chat_template_kwargs":{"enable_thinking":false},"messages":[{"role":"user","content":"What is 17 * 23? Reply with the number only."}]}` → `choices[0].message.content` 非空；失败按 D9。
-- **内存**：启动准入两台 `MemAvailable ≥ MIN_AVAIL_GIB`（默认 110；`MIN_AVAIL_WAIT_S=120`）；看门狗 `MEMGUARD_GIB=2.0` 持续 `MEMGUARD_HOLD_S=4s` 或 `< MEMGUARD_HARD_GIB=1.0` → 停两 rank；固定 env `TF_DSV41_FLOOR_GIB=3.5` / `TF_DSV41_FLOOR_HARD_GIB=2.0` / `TF_DSV41_SERVE_DIP_GIB=2.0`。
+- **内存**：启动准入两台 `MemAvailable ≥ MIN_AVAIL_GIB`（默认 110；`MIN_AVAIL_WAIT_S=120`）；看门狗 `MEMGUARD_GIB=1.0` 持续 `MEMGUARD_HOLD_S=4s` 或连续 2 次采样 `< MEMGUARD_HARD_GIB=0.5` → `docker kill` 两 rank（软门槛低于引擎 `TF_DSV41_FLOOR_HARD_GIB=2.0`，避免正常服务期回落误杀）；固定 env `TF_DSV41_FLOOR_GIB=3.5` / `TF_DSV41_FLOOR_HARD_GIB=2.0` / `TF_DSV41_SERVE_DIP_GIB=2.0`。
 - **磁盘参考**：head ≥ 600 GiB、worker ≥ 300 GiB（仅预检 WARN，不阻断）。**GPU 锁频**：两台人工执行 `nvidia-smi -lgc 0,2200`（不自动提权）。
 - **固定基线 env（`build_engine_env` 必含；值为字面量）**：
 
@@ -202,7 +202,7 @@ docker run --rm --entrypoint tf-dsv41 "tensorfold-dsv41:dsv41-mul1-tp2-$HASH" --
 
 | KEY | 默认 | 校验 / 映射 |
 |---|---|---|
-| `CONTEXT` | `1048576` | 正整数，≤ 1048576，且须为 256 的整数倍（`KV_SPLIT=1` 时须为 512 的整数倍；上游 `tf-dsv41-assets` `poolFromEnv` 对 `TF_DSV41_CONTEXT` 做 `@divExact(limit, 256)`、split 时 `@divExact(pages, 2)`，否则 Zig panic `exact division produced remainder`）；→ `TF_DSV41_CONTEXT` + rank0 `--context`；**指纹项**；设置页 `launch_params.ctx_size` 下拉（256K=`262144` / 512K=`524288`（默认）/ 1M=`1048576`，均为 256/512 整数倍）覆盖此值（旧配置非选项值时自动归一到最近选项并保存；资产目录 `assets-<model_id>-ctx<CONTEXT>` 随生效值变化，改上下文后需重新准备） |
+| `CONTEXT` | `1048576` | 正整数，≤ 1048576，且须为 256 的整数倍（`KV_SPLIT=1` 时须为 512 的整数倍；上游 `tf-dsv41-assets` `poolFromEnv` 对 `TF_DSV41_CONTEXT` 做 `@divExact(limit, 256)`、split 时 `@divExact(pages, 2)`，否则 Zig panic `exact division produced remainder`）；→ `TF_DSV41_CONTEXT` + rank0 `--context`；**指纹项**；设置页 `launch_params.ctx_size` 下拉（256K=`262144` / 512K=`524288`（默认）/ 768K=`786432` / 1M=`1048576`，均为 256/512 整数倍）覆盖此值（旧配置非选项值时自动归一到最近选项并保存；资产目录 `assets-<model_id>-ctx<CONTEXT>` 随生效值变化，改上下文后需重新准备） |
 | `POOL_TOKENS` | `1572864` | 正整数；→ `TF_DSV41_POOL_TOKENS`；**指纹项** |
 | `PARALLEL` | `4` | 1–16；→ `TF_DSV41_SLOTS` + rank0 `--parallel`；**指纹项** |
 | `MAX_TOKENS` | `32768` | 正整数；rank0 `--max-tokens` |
@@ -219,7 +219,7 @@ docker run --rm --entrypoint tf-dsv41 "tensorfold-dsv41:dsv41-mul1-tp2-$HASH" --
 | `SERVED_NAME` | `model_id` | 非空字符串；rank0 `--name` / 冒烟 `model` 字段 |
 | `FABRIC_PEER` | `""` | worker CX7 地址覆盖（空=自动探测） |
 | `MIN_AVAIL_GIB` | `110` | 数（f64） |
-| `MEMGUARD_GIB` / `MEMGUARD_HOLD_S` / `MEMGUARD_HARD_GIB` | `2.0` / `4` / `1.0` | f64 / u64 / f64 |
+| `MEMGUARD_GIB` / `MEMGUARD_HOLD_S` / `MEMGUARD_HARD_GIB` | `1.0` / `4` / `0.5` | f64 / u64 / f64；软门槛应明显低于 `FLOOR_HARD_GIB`（引擎正常服务允许可用内存回落至 `FLOOR_HARD_GIB`/`SERVE_DIP_GIB`） |
 | `FLOOR_GIB` / `FLOOR_HARD_GIB` / `SERVE_DIP_GIB` | `3.5` / `2.0` / `2.0` | f64 |
 
 **解析规则**（`parse_params(&[String]) -> Result<TensorfoldParams, AppError>`）：
@@ -391,9 +391,12 @@ docker run --rm --entrypoint tf-dsv41 "tensorfold-dsv41:dsv41-mul1-tp2-$HASH" --
 
 ### 5.6 看门狗（D6）
 
-spawn tokio 任务（句柄 `AbortHandle` 存 `AppState.tensorfold_watchdog`）：每 2 s 读本机 `/proc/meminfo` 的 `MemAvailable`（kB→GiB）与 worker（`ssh_run "awk '/^MemAvailable:/ {printf \"%.1f\", \$2/1048576}' /proc/meminfo"`，超时 5s，失败跳过该轮）；
-- 本机或 worker 可用 `< MEMGUARD_GIB` 连续累计 ≥ `MEMGUARD_HOLD_S`，或任一方 `< MEMGUARD_HARD_GIB` → `docker stop` 本机 rank0 + ssh `docker stop` rank1（记录 ERROR 日志；容器退出由存活监控走停模型流程）；
-- 触发后任务结束；`MEMGUARD_GIB<=0` 不启动。
+spawn tokio 任务（句柄 `AbortHandle` 存 `AppState.tensorfold_watchdog`），判定逻辑对齐上游 `scripts/memguard.sh`：
+- 本机每 0.5 s 读 `/proc/meminfo` 的 `MemAvailable`（kB→GiB）；worker 由独立采样任务每 2 s 经 `ssh_run "awk '/^MemAvailable:/ {printf \"%.1f\", \$2/1048576}' /proc/meminfo"`（超时 5s）读取，读数超过 10 s 视为过期不参与判定（SSH 失败不折算成低内存）；
+- 软门槛 `MEMGUARD_GIB`（默认 1.0）：本机或 worker 可用 `< MEMGUARD_GIB` 且持续 ≥ `MEMGUARD_HOLD_S`（默认 4s）未回升 → 触发；期间任一次采样 ≥ 软门槛即清零并记 WARN（持续时长 + 最低值），不停止容器；默认软门槛必须低于引擎 `FLOOR_HARD_GIB`（2.0）——正常服务期请求/prompt 会使可用内存瞬时回落到 2.0 GiB 左右，不应触发看门狗；
+- 硬门槛 `MEMGUARD_HARD_GIB`（默认 0.5）：本机连续 2 次采样（间隔 0.5 s）或 worker 连续 2 次独立采样 `< MEMGUARD_HARD_GIB` → 立即触发；
+- 触发后先 `docker kill` 本机 rank0 + ssh `docker kill` rank1（无优雅排空，单次 10s 超时），再记录 ERROR 日志（`write_log` + `model_log`）；容器退出由存活监控走停模型流程，任务结束；
+- `MEMGUARD_GIB<=0` 不启动。
 
 ### 5.7 DGX 直连一键部署双轨扩展（`crates/adm-core/src/pages/dgx_deploy.rs`）
 
@@ -497,4 +500,4 @@ spawn tokio 任务（句柄 `AbortHandle` 存 `AppState.tensorfold_watchdog`）�
 | 2026-12-18 | **启动/停止链路隐患修复**：启动态在清残留/端口检查后、拉起容器前发布到 `running_*`（启动期间 `stop_model` 可取消、SIGINT/SIGTERM `cleanup_processes` 可清理容器；失败/取消回滚后 `clear_tensorfold_start_state` 清态）；清残留提前到端口检查前；内存/视觉/就绪/存活 SSH 或 docker 探测连续 3 次失败即报错（不再空等 2400s / 误报内存 0 GiB）；冒烟前复核取消；就绪等待 rank1 退出同时附 head 日志；`tensorfold_prepare` 检查并复核 `start_in_progress`；`stop_model` 对 TensorFold 改为先停本机 rank0 并用 `docker container inspect` 复核移除，未确认则保留运行态返回 Err，确认后再停 worker rank1 / 清 sidecar |
 | 2026-12-18 | **准备状态/指纹补齐 ref-bundle 戳**：`assets_local_ok` / `tensorfold_setup_status.assets.ready` / `skip4` 要求 `assets-*/ref-bundle.stamp` == 当前内嵌清单哈希，`prepared_fingerprint` 追加 `bundle=<ref_bundle_manifest_hash()>`；内嵌参考树升级后旧资产/旧指纹自动失效并重新生成，避免复用缺 kernel 的旧 `sigs.json`/AOT。前端 `tfNeedsPrepare` 的 Engram 就绪改为仅 `packedR0 && packedR1`（源缓存在打包后已删除），避免每次启动重复执行 `tensorfold_prepare`；§4.4/§4.6/§5.2/§5.3/§5.4/§6 同步 |
 | 2026-12-18 | **修复 `aot-needs` 报 `exact division produced remainder` panic**：上游 `aot_needs.zig` `poolFromEnv` 对 `TF_DSV41_CONTEXT` 做 `@divExact(limit, 256)`（`KV_SPLIT=1` 时再 `@divExact(pages, 2)`），上下文非 256/512 整数倍时触发 Zig panic（通常来自设置页 `launch_params.ctx_size` 自定义值）；`parse_params` 与 `apply_launch_params` 增加倍页校验并给出明确中文报错，§4.2 `CONTEXT` 行同步 |
-| 2026-12-18 | **设置页「最大上下文长度」改为下拉**：固定 256K=`262144` / 512K=`524288`（默认）/ 1M=`1048576` 三档（均为 256/512 整数倍，杜绝自定义非法值触发 `aot-needs` panic）；后端 `DEFAULT_CTX_SIZE` 同步为 `524288`；旧配置非选项值时前端归一到最近选项并静默保存；§4.2 与 README 同步 |
+| 2026-12-18 | **设置页「最大上下文长度」改为下拉**：固定 256K=`262144` / 512K=`524288`（默认）/ 768K=`786432` / 1M=`1048576` 四档（均为 256/512 整数倍，杜绝自定义非法值触发 `aot-needs` panic）；后端 `DEFAULT_CTX_SIZE` 同步为 `524288`；旧配置非选项值时前端归一到最近选项并静默保存；§4.2 与 README 同步 |
