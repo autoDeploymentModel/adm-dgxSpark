@@ -135,6 +135,8 @@ Cookie: adm_session=<sid>
 | `internal` | 500 | `Other` / `Io` / `Config` / `Network` |
 
 - **服务端不设超时**（`download_model` / `start_model` 可能几十分钟）；前端 `fetch` 不设 `AbortSignal`。
+- `get_model_status` 返回 `{ running, starting, model_id, pid, port }`：启动流程进行中（`start_in_progress`，含 TensorFold 拉起容器前的校验阶段及发布运行态后的就绪等待阶段）返回 `starting=true`、`running=false`，`model_id` 取运行中/正在启动的模型 ID；就绪并发出 `model-started` 后才 `running=true`。前端 `model_list.js init()` 据此恢复「启动中」按钮/状态块，不得按 `running` 显示「已启动」。
+- `start_model` 在服务端独立任务执行（`rpc.rs` `tokio::spawn`），浏览器刷新/断开连接不会丢弃处理器 future 而中止长耗时启动（响应仍等待任务结束返回给在线客户端）。
 - 命令必须可重入安全：现有 `start_in_progress`、`pulling_images` 等互斥逻辑保留（HTTP 并发下它们才真正发挥作用）。
 - 匹配 `cmd` 用 `match` 精确匹配，未知命令 → 404 `not_found`，**不得**回显可用命令列表之外的内容。
 

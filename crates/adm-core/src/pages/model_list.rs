@@ -4062,6 +4062,8 @@ async fn start_multi_node(
     }
     state.set_model_running(true);
     state.bump_model_generation();
+    // 先解除启动中标志（StartGuard Drop 幂等），保证 model-started 事件后 get_model_status 立即返回 running
+    state.end_start();
 
     let _ = app.emit("model-started", serde_json::json!({ "model_id": model_id, "port": port }));
 
@@ -4618,6 +4620,7 @@ async fn start_comfyui_docker(
     }
     state.set_model_running(true);
     state.bump_model_generation();
+    state.end_start();
 
     // HTTP 就绪探活（模型清单 engine_ready_probe）：缺省路径 /system_stats
     if ready_probe {
@@ -5007,6 +5010,7 @@ async fn start_vllm_docker(
     }
     state.set_model_running(true);
     state.bump_model_generation();
+    state.end_start();
 
     // HTTP 就绪探活（模型清单 engine_ready_probe）
     if engine_ready_probe {
@@ -5378,6 +5382,7 @@ async fn start_sglang_docker(
     }
     state.set_model_running(true);
     state.bump_model_generation();
+    state.end_start();
 
     // HTTP 就绪探活（模型清单 engine_ready_probe）：扩散/视频类服务无固定就绪 banner
     if engine_ready_probe {
@@ -5537,6 +5542,7 @@ async fn start_model_inner(
     {
         bail!("双机准备进行中，请稍候");
     }
+    state.st().begin_start_model(model_id);
 
     let data_dir = config::data_dir()?;
     let models_dir = data_dir.join("models");
@@ -5816,14 +5822,23 @@ pub async fn get_model_status(state: Arc<Ctx>) -> Result<ModelStatus, AppError> 
         .running_process
         .lock()
         .map_err(|e| e.to_string())?;
-    let model_id = state
+    let running_model_id = state
         .running_model_id
         .lock()
         .map_err(|e| e.to_string())?
         .clone();
     let port = *state.running_port.lock().map_err(|e| e.to_string())?;
+    let start_in_progress = *state
+        .start_in_progress
+        .lock()
+        .map_err(|e| e.to_string())?;
+    let starting_model_id = state
+        .starting_model_id
+        .lock()
+        .map_err(|e| e.to_string())?
+        .clone();
 
-    let running = if let Some(pid) = pid {
+    let alive = if let Some(pid) = pid {
         let mut sys = sysinfo::System::new();
         sys.refresh_all();
         sys.process(sysinfo::Pid::from_u32(pid)).is_some()
@@ -5831,7 +5846,7 @@ pub async fn get_model_status(state: Arc<Ctx>) -> Result<ModelStatus, AppError> 
         false
     };
 
-    if !running {
+    if !alive {
         let mut pid_lock = state.running_process.lock().map_err(|e| e.to_string())?;
         *pid_lock = None;
         let mut model_lock = state.running_model_id.lock().map_err(|e| e.to_string())?;
@@ -5840,8 +5855,14 @@ pub async fn get_model_status(state: Arc<Ctx>) -> Result<ModelStatus, AppError> 
         *port_lock = None;
     }
 
+    // 启动流程进行中（含 TensorFold 拉起容器前的校验阶段、以及发布运行态后的就绪等待阶段）：
+    // 必须返回 starting=true / running=false，不能把未就绪的启动态当「已启动」，
+    // 否则页面刷新/切页后前端会隐藏启动进度按钮。
+    let starting = start_in_progress;
+    let model_id = running_model_id.or(starting_model_id);
     Ok(ModelStatus {
-        running,
+        running: alive && !starting,
+        starting,
         model_id,
         pid,
         port,
@@ -5951,5 +5972,40 @@ mod tests {
             u,
             "https://www.modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/master/config.json"
         );
+    }
+
+    /// 启动期间（含拉起容器前与发布运行态后的就绪等待）必须返回 starting=true / running=false，
+    /// 就绪并解除 start_in_progress 后才返回 running=true
+    #[tokio::test]
+    async fn model_status_distinguishes_starting_from_running() {
+        let dir = std::env::temp_dir().join("adm-test-model-status");
+        let ctx = Ctx::new(crate::Paths {
+            data: dir.clone(),
+            models: dir.join("models"),
+            logs: dir.join("logs"),
+            config: dir.join("config.json"),
+        });
+        assert!(ctx.try_begin_start());
+        ctx.begin_start_model("m1");
+
+        // 拉起容器前（尚未发布运行态）：也需要让前端知道是 m1 正在启动
+        let st = get_model_status(ctx.clone()).await.unwrap();
+        assert!(st.starting && !st.running);
+        assert_eq!(st.model_id.as_deref(), Some("m1"));
+        assert_eq!(st.pid, None);
+
+        // TensorFold 拉起容器前发布的运行态：进程为当前进程（存活）
+        *ctx.running_process.lock().unwrap() = Some(std::process::id());
+        *ctx.running_model_id.lock().unwrap() = Some("m1".to_string());
+        *ctx.running_port.lock().unwrap() = Some(8888);
+        let st = get_model_status(ctx.clone()).await.unwrap();
+        assert!(st.starting, "启动中应标记 starting");
+        assert!(!st.running, "启动中不能报告 running");
+        assert_eq!(st.model_id.as_deref(), Some("m1"));
+        assert_eq!(st.port, Some(8888));
+
+        ctx.end_start();
+        let st = get_model_status(ctx.clone()).await.unwrap();
+        assert!(st.running && !st.starting, "启动结束后应恢复 running");
     }
 }

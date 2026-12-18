@@ -5053,6 +5053,8 @@ pub(crate) async fn start_tensorfold_dual_node(
         Err(e) => {
             rollback_tensorfold_start(app, model_id).await;
             clear_tensorfold_start_state(app, model_id);
+            // 启动失败：发 step=6 error 事件，让刷新/切页后从 status 恢复「启动中」的客户端退出等待态
+            emit_prepare(app, model_id, 6, "error", &e.to_string(), None);
             Err(e)
         }
     }
@@ -5941,6 +5943,9 @@ async fn start_tensorfold_inner(
         abort_liveness(app);
         bail!("启动已取消（收到停止请求）");
     }
+    // 启动即将完成：先结束 `start_in_progress`（StartGuard Drop 时幂等），
+    // 保证 model-started 事件发出后 get_model_status 立即返回 running 而非 starting
+    state.st().end_start();
     state.st().bump_model_generation();
     emit_prepare(app, model_id, 6, "done", "", None);
     let _ = app.emit(

@@ -466,6 +466,7 @@ const EN = {
   "同步镜像到 worker": "Syncing image to worker",
   "同步模型": "Syncing model",
   "准备失败": "Preparation failed",
+  "未知错误": "Unknown error",
   "秒": "s",
   "分": "m",
   "小时": "h",

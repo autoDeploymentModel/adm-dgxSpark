@@ -940,6 +940,10 @@ function showDockerPermissionDialog() {
 // 启动请求进行中标志：挡住重复点击（重复启动会在同一台机器上拉起两个 head，
 // 两个实例抢分布式 master 端口 → EADDRINUSE 直接崩）
 let startBusy = false;
+// 本页发起的启动流程中的 model_id（跨切页保留，mount 不重置；页面刷新后为 null）
+let localStartModelId = null;
+// 从 get_model_status 恢复的「启动中」model_id（非本页发起，需要靠事件兜底退出等待态）
+let restoredStartModelId = null;
 
 async function handleStart(btn) {
   if (startBusy) {
@@ -960,6 +964,8 @@ async function handleStart(btn) {
   const isTensorfold = !!(tfInfo && String(tfInfo.engine || "").toLowerCase() === "tensorfold");
   let tfFlowStarted = false;
   startBusy = true;
+  localStartModelId = modelId;
+  restoredStartModelId = null;
   try {
     if (isTensorfold) {
       // TensorFold：启动前自动检测准备状态（镜像 / 主权重 / Engram / 资产 / 指纹），
@@ -1046,6 +1052,7 @@ async function handleStart(btn) {
   } finally {
     tfPrepareModelId = null;
     startBusy = false;
+    if (localStartModelId === modelId) localStartModelId = null;
     if (tfFlowStarted) {
       // 清理自动准备期间的瞬时状态（按钮文本 / 进度条）；启动成功由 model-started 接管
       if (S().downloadingModels) delete S().downloadingModels[modelId];
@@ -1484,11 +1491,23 @@ async function handleTauriEvent(type, payload) {
       break;
     }
     case "tensorfold-prepare": {
+      const stepNo = Number(payload.step);
+      const phase = String(payload.phase || "");
+      const detail = String(payload.detail || "");
+      // 启动阶段失败且不是本页发起的启动（刷新/切页后由 status 恢复的「启动中」）：
+      // 本页没有 start_model 的 catch 兜底，需要在此退出等待态并提示
+      if (phase === "error" && stepNo === 6 && localStartModelId !== model_id && restoredStartModelId === model_id) {
+        restoredStartModelId = null;
+        if (S().startingModelId === model_id) {
+          S().startingModelId = null;
+          tfClearView(model_id);
+        }
+        showToast(_t("启动失败: ") + (detail || _t("未知错误")));
+        renderModelTable();
+        break;
+      }
       const activeId = tfActiveModelId();
       if (activeId && model_id === activeId) {
-        const stepNo = Number(payload.step);
-        const phase = String(payload.phase || "");
-        const detail = String(payload.detail || "");
         if (phase === "error") {
           tfUpdateView(model_id, { step: stepNo, phase: "error", detail: detail || _t("准备失败") });
         } else if (phase === "run") {
@@ -1530,6 +1549,7 @@ async function handleTauriEvent(type, payload) {
     case "model-started":
     case "model-stopped": {
       if (model_id) {
+        if (restoredStartModelId === model_id) restoredStartModelId = null;
         const m = tfFindModel(model_id);
         if (m && String(m.engine || "").toLowerCase() === "tensorfold") {
           await refreshTensorfoldStatus(model_id);
@@ -1617,9 +1637,34 @@ async function init() {
   }
 
   if (statusR.status === "fulfilled") {
-    if (statusR.value && statusR.value.running) {
-      st.runningModelId = statusR.value.model_id;
-      st.runningModelPort = statusR.value.port;
+    const sv = statusR.value;
+    if (sv && sv.starting && sv.model_id) {
+      // 启动中（TensorFold 拉起容器前即发布运行态以支持取消）：恢复「启动中」按钮与状态块，
+      // 不能按 running 处理，否则模型尚未就绪就显示「已启动」并隐藏启动进度按钮
+      st.runningModelId = null;
+      st.runningModelPort = null;
+      st.startingModelId = sv.model_id;
+      if (localStartModelId !== sv.model_id) restoredStartModelId = sv.model_id;
+      if (!st.startViews[sv.model_id]) {
+        // 页面刷新后 startViews 丢失：重建启动中视图，后续 tensorfold-prepare 事件继续更新
+        tfResetView(sv.model_id, { step: 6, phase: "start" });
+      }
+    } else if (sv && sv.running && sv.model_id) {
+      st.runningModelId = sv.model_id;
+      st.runningModelPort = sv.port;
+      st.startingModelId = null;
+      restoredStartModelId = null;
+      tfClearView(sv.model_id);
+    } else if (!localStartModelId) {
+      // 后端已无运行/启动中的模型：清理切页/刷新前残留的状态（本页启动流程进行中时不动）
+      st.runningModelId = null;
+      st.runningModelPort = null;
+      restoredStartModelId = null;
+      if (st.startingModelId) {
+        const staleId = st.startingModelId;
+        st.startingModelId = null;
+        tfClearView(staleId);
+      }
     }
   } else {
     console.error("获取模型状态失败:", statusR.reason);

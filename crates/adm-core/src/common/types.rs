@@ -14,7 +14,10 @@ pub struct SystemInfo {
 
 #[derive(Serialize, Clone)]
 pub struct ModelStatus {
+    /// 模型已完全就绪（启动流程已结束）；启动中为 false
     pub running: bool,
+    /// 启动流程进行中（`start_in_progress`，含 TensorFold 拉起容器前校验与发布运行态后就绪等待）
+    pub starting: bool,
     pub model_id: Option<String>,
     pub pid: Option<u32>,
     pub port: Option<u16>,

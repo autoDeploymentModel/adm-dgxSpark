@@ -294,26 +294,38 @@ async fn route(srv: Arc<AppSrv>, cmd: String, body: Bytes) -> Response {
             Err(resp) => return resp,
         },
         "start_model" => match parse::<StartModelArgs>(&body) {
-            Ok(a) => to_value(
-                model_list::start_model(
-                    ctx.clone(),
-                    ctx.clone(),
-                    a.model_id,
-                    a.params,
-                    a.device,
-                    a.vllm_image,
-                    a.vllm_flags,
-                    a.vllm_env,
-                    a.extra_mounts,
-                    a.engine,
-                    a.engine_image,
-                    a.engine_command,
-                    a.engine_ready_patterns,
-                    a.engine_ready_probe,
-                    a.engine_ready_path,
+            Ok(a) => {
+                // 启动可能持续数十分钟，且 TensorFold 在拉起容器前即发布运行态以支持取消；
+                // 放入独立任务执行，避免浏览器刷新 / 断开连接时 axum 丢弃处理器 future
+                // 导致启动半途中止、容器与运行态残留（JoinHandle 被 drop 时任务仍继续运行）。
+                let task_ctx = ctx.clone();
+                let joined = tokio::spawn(async move {
+                    model_list::start_model(
+                        task_ctx.clone(),
+                        task_ctx,
+                        a.model_id,
+                        a.params,
+                        a.device,
+                        a.vllm_image,
+                        a.vllm_flags,
+                        a.vllm_env,
+                        a.extra_mounts,
+                        a.engine,
+                        a.engine_image,
+                        a.engine_command,
+                        a.engine_ready_patterns,
+                        a.engine_ready_probe,
+                        a.engine_ready_path,
+                    )
+                    .await
+                })
+                .await;
+                to_value(
+                    joined.unwrap_or_else(|e| {
+                        Err(AppError::msg(format!("启动任务异常终止: {}", e)))
+                    }),
                 )
-                .await,
-            ),
+            }
             Err(resp) => return resp,
         },
         "stop_model" => to_value(model_list::stop_model(ctx.clone(), ctx.clone()).await),

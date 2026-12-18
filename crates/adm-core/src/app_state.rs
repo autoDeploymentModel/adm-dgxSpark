@@ -28,6 +28,8 @@ pub struct AppState {
     /// 启动进行中标志：挡住重复点击 / 并发触发的 start_model
     /// （两次启动会把同一台机器上的 head 拉起两次，两个实例抢 master 端口直接崩）
     pub start_in_progress: Mutex<bool>,
+    /// 正在启动的模型 ID（与 start_in_progress 同步设置/清除，供 get_model_status 区分启动中与已启动）
+    pub starting_model_id: Mutex<Option<String>>,
     /// 「预期停止」标记（模型 ID）：由 stop_model / 退出清理设置，由退出监控线程消费。
     /// 保存模型 ID 而非 bool，避免旧进程的退出监控在新模型启动后误命中。
     pub stop_expected: Mutex<Option<String>>,
@@ -96,6 +98,7 @@ impl AppState {
             model_running: Mutex::new(false),
             model_generation: Mutex::new(0),
             start_in_progress: Mutex::new(false),
+            starting_model_id: Mutex::new(None),
             stop_expected: Mutex::new(None),
             tensorfold_busy: Mutex::new(None),
             tensorfold_watchdog: Mutex::new(None),
@@ -114,9 +117,15 @@ impl AppState {
         true
     }
 
+    /// 记录本次启动流程的模型 ID（`start_model_inner` 取得 StartGuard 后立即调用）
+    pub fn begin_start_model(&self, model_id: &str) {
+        *self.starting_model_id.lock().unwrap_or_else(|e| e.into_inner()) = Some(model_id.to_string());
+    }
+
     /// 退出「启动中」状态（启动流程结束 / 失败时调用，正常由 StartGuard Drop 触发）
     pub fn end_start(&self) {
         *self.start_in_progress.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        *self.starting_model_id.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// 标记「预期停止」（stop_model / 退出清理开头调用）
