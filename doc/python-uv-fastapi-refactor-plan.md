@@ -164,7 +164,7 @@ HTTP 400
 | 路径 | 契约 |
 |---|---|
 | 数据目录 | `ADM_DATA_DIR` 非空优先；Linux `~/.local/share/com.adm.be/`；Windows/兜底为可执行文件所在目录（`common/config.rs::data_dir` 原逻辑） |
-| `<data>/config.json` | `Settings` JSON，**snake_case** 字段（`launch_params`、`vllm_args`、`multi_node_args`、`debug_logging`、`language`、`proxy_url`）；`save_settings` 写 pretty JSON 并刷盘；`load_settings` 解析后若 `launch_params.ctx_size` 缺失或 ≤0 则置 `256000` |
+| `<data>/config.json` | `Settings` JSON，**snake_case** 字段（`launch_params`、`vllm_args`、`multi_node_args`、`debug_logging`、`language`、`proxy_url`）；`save_settings` 写 pretty JSON 并刷盘；`load_settings` 解析后若 `launch_params.ctx_size` 缺失或 ≤0 则置 `524288` |
 | 嵌套模型 | `LaunchParams` / `VllmArgs` / `MultiNodeArgs` / `NodeInfo`：字段名/默认值照抄 `common/types.rs`（含 `dual_rail` 默认 `true`、`rail2_ip_a=192.168.178.11`、`rail2_ip_b=192.168.178.12`、`dist_init_port` 默认/0 回落 `9090`）；**响应里的 `Hw*`/`SystemInfo`/`ModelStatus` 等输出结构保持 Rust 的 `rename_all="camelCase"` 结果** |
 | 参数壳 | 仅 RPC `XxxArgs` 为 camelCase（serde `rename_all="camelCase"`）。**不要**把 `config.json`/嵌套 Settings 改成 camelCase |
 | `<data>/token` | 32 位 hex（`secrets.token_hex(16)` 等价）；写入权限 `0600`（Unix）；优先级 `--token` > `ADM_TOKEN` > 文件已存在值 > 新生成 |

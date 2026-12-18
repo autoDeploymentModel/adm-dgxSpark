@@ -202,7 +202,7 @@ docker run --rm --entrypoint tf-dsv41 "tensorfold-dsv41:dsv41-mul1-tp2-$HASH" --
 
 | KEY | 默认 | 校验 / 映射 |
 |---|---|---|
-| `CONTEXT` | `1048576` | 正整数，≤ 1048576；→ `TF_DSV41_CONTEXT` + rank0 `--context`；**指纹项**；设置页 `launch_params.ctx_size`（>0 且 ≤1048576）覆盖此值（资产目录 `assets-<model_id>-ctx<CONTEXT>` 随生效值变化，改上下文后需重新准备） |
+| `CONTEXT` | `1048576` | 正整数，≤ 1048576，且须为 256 的整数倍（`KV_SPLIT=1` 时须为 512 的整数倍；上游 `tf-dsv41-assets` `poolFromEnv` 对 `TF_DSV41_CONTEXT` 做 `@divExact(limit, 256)`、split 时 `@divExact(pages, 2)`，否则 Zig panic `exact division produced remainder`）；→ `TF_DSV41_CONTEXT` + rank0 `--context`；**指纹项**；设置页 `launch_params.ctx_size` 下拉（256K=`262144` / 512K=`524288`（默认）/ 1M=`1048576`，均为 256/512 整数倍）覆盖此值（旧配置非选项值时自动归一到最近选项并保存；资产目录 `assets-<model_id>-ctx<CONTEXT>` 随生效值变化，改上下文后需重新准备） |
 | `POOL_TOKENS` | `1572864` | 正整数；→ `TF_DSV41_POOL_TOKENS`；**指纹项** |
 | `PARALLEL` | `4` | 1–16；→ `TF_DSV41_SLOTS` + rank0 `--parallel`；**指纹项** |
 | `MAX_TOKENS` | `32768` | 正整数；rank0 `--max-tokens` |
@@ -496,3 +496,5 @@ spawn tokio 任务（句柄 `AbortHandle` 存 `AppState.tensorfold_watchdog`）�
 | 2026-12-17 | **修复 worker 运行时资产同步后校验恒失败**：`assets_remote_match` 原先把 `stat -Lc %s <path>` 拼进 `echo stat …`，实际只回显命令文本、解析不到数字恒判不一致；改为本地校验 4 个必需产物非空后，远端用 `find -type f -printf '%s\n' \| awk` 统计整个 assets 目录的文件数与总字节并与本地 `dir_stats` 比较（配合 `rsync -a --delete` 确认无缺漏） |
 | 2026-12-18 | **启动/停止链路隐患修复**：启动态在清残留/端口检查后、拉起容器前发布到 `running_*`（启动期间 `stop_model` 可取消、SIGINT/SIGTERM `cleanup_processes` 可清理容器；失败/取消回滚后 `clear_tensorfold_start_state` 清态）；清残留提前到端口检查前；内存/视觉/就绪/存活 SSH 或 docker 探测连续 3 次失败即报错（不再空等 2400s / 误报内存 0 GiB）；冒烟前复核取消；就绪等待 rank1 退出同时附 head 日志；`tensorfold_prepare` 检查并复核 `start_in_progress`；`stop_model` 对 TensorFold 改为先停本机 rank0 并用 `docker container inspect` 复核移除，未确认则保留运行态返回 Err，确认后再停 worker rank1 / 清 sidecar |
 | 2026-12-18 | **准备状态/指纹补齐 ref-bundle 戳**：`assets_local_ok` / `tensorfold_setup_status.assets.ready` / `skip4` 要求 `assets-*/ref-bundle.stamp` == 当前内嵌清单哈希，`prepared_fingerprint` 追加 `bundle=<ref_bundle_manifest_hash()>`；内嵌参考树升级后旧资产/旧指纹自动失效并重新生成，避免复用缺 kernel 的旧 `sigs.json`/AOT。前端 `tfNeedsPrepare` 的 Engram 就绪改为仅 `packedR0 && packedR1`（源缓存在打包后已删除），避免每次启动重复执行 `tensorfold_prepare`；§4.4/§4.6/§5.2/§5.3/§5.4/§6 同步 |
+| 2026-12-18 | **修复 `aot-needs` 报 `exact division produced remainder` panic**：上游 `aot_needs.zig` `poolFromEnv` 对 `TF_DSV41_CONTEXT` 做 `@divExact(limit, 256)`（`KV_SPLIT=1` 时再 `@divExact(pages, 2)`），上下文非 256/512 整数倍时触发 Zig panic（通常来自设置页 `launch_params.ctx_size` 自定义值）；`parse_params` 与 `apply_launch_params` 增加倍页校验并给出明确中文报错，§4.2 `CONTEXT` 行同步 |
+| 2026-12-18 | **设置页「最大上下文长度」改为下拉**：固定 256K=`262144` / 512K=`524288`（默认）/ 1M=`1048576` 三档（均为 256/512 整数倍，杜绝自定义非法值触发 `aot-needs` panic）；后端 `DEFAULT_CTX_SIZE` 同步为 `524288`；旧配置非选项值时前端归一到最近选项并静默保存；§4.2 与 README 同步 |

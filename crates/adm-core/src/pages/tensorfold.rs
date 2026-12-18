@@ -291,7 +291,8 @@ impl Default for TensorfoldParams {
 impl TensorfoldParams {
     /// 应用设置页「模型启动参数」：端口与上下文长度以设置页为准（覆盖清单 `PORT` / `CONTEXT`）。
     /// - `port`：`Some(p)` 且 `p > 0` 生效，缺省/非法回落 vLLM 同款默认 8000；
-    /// - `ctx_size`：`Some(c)` 且 `c > 0` 生效（上限 1048576，超限报错）；`0`/`None` 保留清单 `CONTEXT`。
+    /// - `ctx_size`：`Some(c)` 且 `c > 0` 生效（上限 1048576，超限报错；须为 256 的整数倍，
+    ///   `KV_SPLIT=1` 时须为 512 的整数倍）；`0`/`None` 保留清单 `CONTEXT`。
     pub fn apply_launch_params(&mut self, launch: &LaunchParams) -> Result<(), AppError> {
         self.port = launch.port.filter(|p| *p > 0).unwrap_or(8000);
         if let Some(ctx) = launch.ctx_size.filter(|c| *c > 0) {
@@ -301,6 +302,7 @@ impl TensorfoldParams {
                     ctx
                 );
             }
+            validate_context(ctx as u64, self.kv_split, "设置页「最大上下文长度」")?;
             self.context = ctx as u64;
         }
         Ok(())
@@ -314,6 +316,34 @@ impl TensorfoldParams {
             s.to_string()
         }
     }
+}
+
+/// TensorFold KV 池按 256 token 分页，上游 `tf-dsv41-assets` 对 `TF_DSV41_CONTEXT` 做 `@divExact(limit, 256)`
+/// （`KV_SPLIT=1` 时再 `@divExact(pages, 2)`），非整数倍会触发 Zig panic（`exact division produced remainder`）。
+const TF_CONTEXT_PAGE: u64 = 256;
+
+fn validate_context(context: u64, kv_split: bool, label: &str) -> Result<(), AppError> {
+    let align = if kv_split {
+        TF_CONTEXT_PAGE * 2
+    } else {
+        TF_CONTEXT_PAGE
+    };
+    if context % align != 0 {
+        let extra = if kv_split {
+            "（KV_SPLIT=1 时须为 512 的整数倍）"
+        } else {
+            ""
+        };
+        bail!(
+            "{} ({}) 必须为 {} 的整数倍{}（TensorFold KV 池每页 {} token，如 256000、1048576）",
+            label,
+            context,
+            align,
+            extra,
+            TF_CONTEXT_PAGE
+        );
+    }
+    Ok(())
 }
 
 fn parse_positive_u64(key: &str, val: &str, max: Option<u64>) -> Result<u64, AppError> {
@@ -482,6 +512,7 @@ pub fn parse_params(lines: &[String]) -> Result<TensorfoldParams, AppError> {
             }
         }
     }
+    validate_context(p.context, p.kv_split, "vllm_env 参数 CONTEXT")?;
     Ok(p)
 }
 
@@ -5781,6 +5812,32 @@ mod tests {
                 host: None,
             })
             .is_err());
+
+        // 非 256 整数倍（上游 @divExact(limit, 256) 会 panic）在进入 prepare/启动前报错
+        let mut s = parse_params(&[]).unwrap();
+        assert!(s
+            .apply_launch_params(&LaunchParams {
+                ctx_size: Some(1_000_000),
+                port: None,
+                host: None,
+            })
+            .is_err());
+        assert_eq!(s.context, 1048576);
+        let mut u = parse_params(&["CONTEXT=512".to_string(), "KV_SPLIT=1".to_string()]).unwrap();
+        assert!(u
+            .apply_launch_params(&LaunchParams {
+                ctx_size: Some(768),
+                port: None,
+                host: None,
+            })
+            .is_err());
+        assert!(u
+            .apply_launch_params(&LaunchParams {
+                ctx_size: Some(1024),
+                port: None,
+                host: None,
+            })
+            .is_ok());
     }
 
     #[test]
@@ -5845,6 +5902,11 @@ mod tests {
         assert!(one("CONTEXT=0").is_err());
         assert!(one("CONTEXT=1048577").is_err());
         assert!(one("CONTEXT=abc").is_err());
+        // TensorFold KV 池按 256 token 分页：上游 @divExact(limit, 256) 要求整数倍
+        assert!(one("CONTEXT=1000000").is_err());
+        assert!(one("CONTEXT=256").is_ok());
+        assert!(parse_params(&["CONTEXT=256".to_string(), "KV_SPLIT=1".to_string()]).is_err());
+        assert!(parse_params(&["CONTEXT=512".to_string(), "KV_SPLIT=1".to_string()]).is_ok());
         assert!(one("PARALLEL=17").is_err());
         assert!(one("PARALLEL=0").is_err());
         assert!(one("THINKING=2").is_err());

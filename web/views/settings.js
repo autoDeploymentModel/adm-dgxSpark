@@ -284,7 +284,7 @@ const template = `
           <div class="param-group-title">${_t("基础参数")}</div>
           <div class="param-row">
             <div class="param-label">${_t("最大上下文长度")}<div class="param-key">--max-model-len</div></div>
-            <div class="param-input"><input type="number" id="ctx_size" value="256000" min="0"><div class="param-desc">${_t("模型最大上下文长度，默认 256000")}</div></div>
+            <div class="param-input"><select id="ctx_size"><option value="262144">256K</option><option value="524288" selected>512K</option><option value="1048576">1M</option></select><div class="param-desc">${_t("模型最大上下文长度，默认 512K")}</div></div>
           </div>
           <div class="param-row">
             <div class="param-label">${_t("共享内存")}<div class="param-key">--shm-size</div></div>
@@ -548,7 +548,19 @@ const template = `
 </div>
 `;
 
-const DEFAULT_CTX_SIZE = 256000;
+const CTX_SIZE_OPTIONS = [262144, 524288, 1048576];
+const DEFAULT_CTX_SIZE = 524288;
+
+function normalizeCtxSize(v) {
+  const n = Number(v);
+  if (CTX_SIZE_OPTIONS.indexOf(n) !== -1) return n;
+  if (!isFinite(n) || n <= 0) return DEFAULT_CTX_SIZE;
+  let best = CTX_SIZE_OPTIONS[0];
+  for (const opt of CTX_SIZE_OPTIONS) {
+    if (Math.abs(opt - n) < Math.abs(best - n)) best = opt;
+  }
+  return best;
+}
 
 const invoke = () => window.__adm_invoke;
 
@@ -1103,12 +1115,13 @@ function getParamsFromForm() {
 
 function fillFormFromParams(params) {
   const p = params || {};
-  document.getElementById("ctx_size").value = p.ctx_size ?? p.ctxSize ?? DEFAULT_CTX_SIZE;
+  const ctx = normalizeCtxSize(p.ctx_size ?? p.ctxSize);
+  document.getElementById("ctx_size").value = String(ctx);
   const portEl = document.getElementById("port");
   if (portEl) portEl.value = p.port ?? 8000;
 }
 
-async function saveParams() {
+async function saveParams(opts) {
   const params = getParamsFromForm();
   console.log("[settings] 保存参数:", JSON.stringify(params));
   try {
@@ -1121,7 +1134,7 @@ async function saveParams() {
     s.proxy_url = proxyEl ? proxyEl.value.trim() : "";
     await invoke()("save_settings", { settings: s });
     console.log("[settings] 保存成功");
-    showToast(_t("设置已保存，重启模型后生效"));
+    if (!(opts && opts.silent)) showToast(_t("设置已保存，重启模型后生效"));
   } catch (e) {
     console.error("[settings] 保存失败:", e);
     showToast(_t("保存失败: ") + e, true);
@@ -1667,6 +1680,10 @@ export default {
         // 代理地址回填
         var proxyEl = document.getElementById("proxy_url");
         if (proxyEl) proxyEl.value = (settings && settings.proxy_url) || "";
+        const rawCtx = params ? (params.ctx_size ?? params.ctxSize) : undefined;
+        if (rawCtx != null && normalizeCtxSize(rawCtx) !== Number(rawCtx)) {
+          await saveParams({ silent: true });
+        }
       } catch (e) {
         console.error("加载设置失败:", e);
       }

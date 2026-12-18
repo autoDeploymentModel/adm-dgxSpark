@@ -31,7 +31,7 @@ pub async fn save_settings(app: Arc<Ctx>, settings: Settings) -> Result<(), AppE
     Ok(())
 }
 
-const DEFAULT_CTX_SIZE: i32 = 256000;
+const DEFAULT_CTX_SIZE: i32 = 524288;
 pub async fn load_settings(_app: Arc<Ctx>) -> Result<Settings, AppError> {
     let data_dir = config::data_dir()?;
     let config_path = data_dir.join("config.json");
