@@ -73,14 +73,14 @@
 - **通用 docker 参数**（两 rank）：`--init --gpus all --ipc=host --network host --ulimit memlock=-1 --ulimit stack=67108864 --cap-add IPC_LOCK --device /dev/infiniband --security-opt seccomp=<seccomp 文件> --log-driver json-file --log-opt max-size=100m --log-opt max-file=3` + 挂载 `/model:ro`、`/engram:ro`、`/assets:ro`、`/prepared`、`/sessions`、`/cache`、`/run/secrets/rank-secret:ro`。
 - **rank0 命令**：`tensorfold-dsv41 serve /model --host 0.0.0.0 --port <PORT> --name <SERVED_NAME> --context <CONTEXT> --parallel <PARALLEL> --max-tokens <MAX_TOKENS>` + `--no-thinking`（THINKING=0）+ `--no-drafts`（DRAFTS=0）+ `--reasoning-effort <REASONING_EFFORT>`（非空时）。
 - **rank1 命令**：`tf-dsv41 follow /model /assets`。
-- **vision sidecar**（仅 `VISION=1`）：`<vision_container> --init --gpus all --network host --memory=6g -e VISION_PRELOAD=1 -v <模型目录>:/model:ro -v <vision 目录>:/vision:ro --entrypoint python3 <image> /vision/vision_encoder.py --model /model --host <bind> --port 18950 --max-images <VISION_MAX_IMAGES> --max-rows <VISION_MAX_ROWS>`；等端口监听 ≤ `VISION_WAIT=300s`；bind=`127.0.0.1`（head，默认）或 worker CX7 地址（`VISION_ON_WORKER=1`）。
+- **vision sidecar**（仅 `VISION=1`）：`<vision_container> --init --gpus all --network host --memory=6g -e VISION_PRELOAD=1 -v <模型目录>:/model:ro -v <vision 目录>:/vision:ro --entrypoint python3 <image> /vision/vision_encoder.py --model /model --host <bind> --port 18950 --max-images <VISION_MAX_IMAGES> --max-rows <VISION_MAX_ROWS>`；等端口监听 ≤ `VISION_WAIT=300s`；bind=`127.0.0.1`（head，`VISION_ON_WORKER=0`）或 worker CX7 地址（`VISION_ON_WORKER=1`，`doc/model.json` 默认值：head 还要跑 ADM/桌面，sidecar 放 worker 给 head 腾出约 1–2 GiB）。
 - **rank secret**：32 随机字节 base64（mode 600）→ head `<data>/tensorfold/state/rank-secret`，scp 到 worker `~/.local/state/dsv41-tensorfold/rank-secret`（目录 chmod 700）；容器 env `TF_RANK_SECRET_FILE=/run/secrets/rank-secret`。
 - **seccomp**：head `<data>/tensorfold/state/seccomp-io-uring.json` + worker `~/.local/state/dsv41-tensorfold/seccomp-io-uring.json`（均来自内嵌资源，mode 600）。
 - **每 rank 追加 env**：`TF_TP_MASTER=<head CX7 源地址>`、`TF_TP_PORT=<dist_init_port>`、`TF_TP_DEVICE=0`、`TF_TP_RANK=0|1`、`TF_TP_ROCE_HCA=<该 rank HCA 列表（逗号分隔，主轨在首位）>`、`NCCL_SOCKET_IFNAME=<该 rank 主网卡>`、`NCCL_IB_HCA=<该 rank HCA 列表>`、`NCCL_IB_GID_INDEX=<GID index>`。
 - **设置页额外环境变量（`multi_node_args.extra_env`）**：每行 `KEY=VALUE`（忽略空行 / `#` 注释；键须 `[A-Z0-9_]` 且长 > 1、值非空，否则忽略并 WARN）先以 `-e KEY=VALUE` 注入两 rank；随后注入本方案固定基线 / 派生 / 每 rank / 清单 `vllm_env` 透传（同名键后者生效，被覆盖的 extra_env 键记 WARN）。用途：`NCCL_DEBUG=TRACE` / `NCCL_SOCKET_NTHREADS=1` 等排查变量。
 - **就绪**：轮询 `GET http://127.0.0.1:<PORT>/v1/models`（5 s 间隔，`WAIT_TIMEOUT=2400s`），同时检查两容器非 Exited/Dead。
 - **冒烟**：`POST /v1/chat/completions` body `{"model":"<SERVED_NAME>","max_tokens":16,"temperature":0,"chat_template_kwargs":{"enable_thinking":false},"messages":[{"role":"user","content":"What is 17 * 23? Reply with the number only."}]}` → `choices[0].message.content` 非空；失败按 D9。
-- **内存**：启动准入两台 `MemAvailable ≥ MIN_AVAIL_GIB`（默认 110；`MIN_AVAIL_WAIT_S=120`）；看门狗 `MEMGUARD_GIB=1.0` 持续 `MEMGUARD_HOLD_S=4s` 或连续 2 次采样 `< MEMGUARD_HARD_GIB=0.5` → `docker kill` 两 rank（软门槛低于引擎 `TF_DSV41_FLOOR_HARD_GIB=2.0`，避免正常服务期回落误杀）；固定 env `TF_DSV41_FLOOR_GIB=3.5` / `TF_DSV41_FLOOR_HARD_GIB=2.0` / `TF_DSV41_SERVE_DIP_GIB=2.0`。
+- **内存**：启动准入两台 `MemAvailable ≥ MIN_AVAIL_GIB`（默认 110；`MIN_AVAIL_WAIT_S=120`）；看门狗 `MEMGUARD_GIB=0.5` 持续 `MEMGUARD_HOLD_S=4s` 或连续 2 次采样 `< MEMGUARD_HARD_GIB=0.25` → `docker kill` 两 rank（只作最后保护：引擎允许正常服务回落至 `TF_DSV41_FLOOR_HARD_GIB=2.0`，260K 上下文请求 prefill 瞬时回落约 1.1–1.4 GiB；head 仅 3.42 GiB 基线时实测谷值 0.81 GiB，故清单默认 `VISION_ON_WORKER=1` + `POOL_TOKENS=1048576` 给 head 预留 ≥2 GiB 裕量，门槛低于该谷值避免误杀）；固定 env `TF_DSV41_FLOOR_GIB=3.5` / `TF_DSV41_FLOOR_HARD_GIB=2.0` / `TF_DSV41_SERVE_DIP_GIB=2.0`。
 - **磁盘参考**：head ≥ 600 GiB、worker ≥ 300 GiB（仅预检 WARN，不阻断）。**GPU 锁频**：两台人工执行 `nvidia-smi -lgc 0,2200`（不自动提权）。
 - **固定基线 env（`build_engine_env` 必含；值为字面量）**：
 
@@ -184,9 +184,9 @@ docker run --rm --entrypoint tf-dsv41 "tensorfold-dsv41:dsv41-mul1-tp2-$HASH" --
   "engine_ready_path": "/v1/models",
   "exclusive_group": "dsv41",
   "vllm_env": [
-    "CONTEXT=1048576", "POOL_TOKENS=1572864", "PARALLEL=4", "MAX_TOKENS=32768",
+    "CONTEXT=1048576", "POOL_TOKENS=1048576", "PARALLEL=4", "MAX_TOKENS=32768",
     "THINKING=1", "REASONING_EFFORT=high", "DRAFTS=1", "KV_SPLIT=0",
-    "EXPERT_TOPP=0.85", "VISION=1", "VISION_ON_WORKER=0",
+    "EXPERT_TOPP=0.85", "VISION=1", "VISION_ON_WORKER=1",
     "VISION_MAX_IMAGES=50", "VISION_MAX_ROWS=40000", "PORT=8888"
   ],
   "model_size": "≈198 GB 权重 + ≈189 GB Engram",
@@ -203,7 +203,7 @@ docker run --rm --entrypoint tf-dsv41 "tensorfold-dsv41:dsv41-mul1-tp2-$HASH" --
 | KEY | 默认 | 校验 / 映射 |
 |---|---|---|
 | `CONTEXT` | `1048576` | 正整数，≤ 1048576，且须为 256 的整数倍（`KV_SPLIT=1` 时须为 512 的整数倍；上游 `tf-dsv41-assets` `poolFromEnv` 对 `TF_DSV41_CONTEXT` 做 `@divExact(limit, 256)`、split 时 `@divExact(pages, 2)`，否则 Zig panic `exact division produced remainder`）；→ `TF_DSV41_CONTEXT` + rank0 `--context`；**指纹项**；设置页 `launch_params.ctx_size` 下拉（256K=`262144` / 512K=`524288`（默认）/ 768K=`786432` / 1M=`1048576`，均为 256/512 整数倍）覆盖此值（旧配置非选项值时自动归一到最近选项并保存；资产目录 `assets-<model_id>-ctx<CONTEXT>` 随生效值变化，改上下文后需重新准备） |
-| `POOL_TOKENS` | `1572864` | 正整数；→ `TF_DSV41_POOL_TOKENS`；**指纹项** |
+| `POOL_TOKENS` | `1572864` | 正整数；→ `TF_DSV41_POOL_TOKENS`；**指纹项**。清单示例取 `1048576`（上游 README 对 head 内存紧张场景的推荐值，相对 1.5M 每 rank 省约 0.88 GiB；仍容纳 4 路 260K 会话） |
 | `PARALLEL` | `4` | 1–16；→ `TF_DSV41_SLOTS` + rank0 `--parallel`；**指纹项** |
 | `MAX_TOKENS` | `32768` | 正整数；rank0 `--max-tokens` |
 | `THINKING` | `1` | `0\|1`；0 → rank0 `--no-thinking` |
@@ -212,14 +212,14 @@ docker run --rm --entrypoint tf-dsv41 "tensorfold-dsv41:dsv41-mul1-tp2-$HASH" --
 | `KV_SPLIT` | `0` | `0\|1`；→ `TF_DSV41_KV_SPLIT`；**指纹项** |
 | `EXPERT_TOPP` | `0.85` | 0–1 小数或空；→ `TF_DSV41_EXPERT_TOPP` |
 | `VISION` | `1` | `0\|1`；sidecar 开关 |
-| `VISION_ON_WORKER` | `0` | `0\|1`；sidecar 放 worker |
+| `VISION_ON_WORKER` | `0` | `0\|1`；sidecar 放 worker；清单示例取 `1`（head 承载 ADM/桌面时避免额外占用约 1–2 GiB） |
 | `VISION_MAX_IMAGES` | `50` | 正整数 |
 | `VISION_MAX_ROWS` | `40000` | 正整数 |
 | `PORT` | `8888` | 1–65535；→ rank0 `--port`；**设置页 `launch_params.port`（>0；缺省/0 回落 8000）覆盖此值**；须 ≠ `dist_init_port` |
 | `SERVED_NAME` | `model_id` | 非空字符串；rank0 `--name` / 冒烟 `model` 字段 |
 | `FABRIC_PEER` | `""` | worker CX7 地址覆盖（空=自动探测） |
 | `MIN_AVAIL_GIB` | `110` | 数（f64） |
-| `MEMGUARD_GIB` / `MEMGUARD_HOLD_S` / `MEMGUARD_HARD_GIB` | `1.0` / `4` / `0.5` | f64 / u64 / f64；软门槛应明显低于 `FLOOR_HARD_GIB`（引擎正常服务允许可用内存回落至 `FLOOR_HARD_GIB`/`SERVE_DIP_GIB`） |
+| `MEMGUARD_GIB` / `MEMGUARD_HOLD_S` / `MEMGUARD_HARD_GIB` | `0.5` / `4` / `0.25` | f64 / u64 / f64；仅作最后保护，必须低于正常服务期谷值（260K 上下文 prefill 瞬时回落约 1.1–1.4 GiB，旧值 1.0 在 head 仅 3.42 GiB 基线时会误杀正常请求）；同时用清单 `VISION_ON_WORKER=1` + `POOL_TOKENS=1048576` 留足 head 裕量 |
 | `FLOOR_GIB` / `FLOOR_HARD_GIB` / `SERVE_DIP_GIB` | `3.5` / `2.0` / `2.0` | f64 |
 
 **解析规则**（`parse_params(&[String]) -> Result<TensorfoldParams, AppError>`）：
@@ -394,8 +394,8 @@ docker run --rm --entrypoint tf-dsv41 "tensorfold-dsv41:dsv41-mul1-tp2-$HASH" --
 
 spawn tokio 任务（句柄 `AbortHandle` 存 `AppState.tensorfold_watchdog`），判定逻辑对齐上游 `scripts/memguard.sh`：
 - 本机每 0.5 s 读 `/proc/meminfo` 的 `MemAvailable`（kB→GiB）；worker 由独立采样任务每 2 s 经 `ssh_run "awk '/^MemAvailable:/ {printf \"%.1f\", \$2/1048576}' /proc/meminfo"`（超时 5s）读取，读数超过 10 s 视为过期不参与判定（SSH 失败不折算成低内存）；
-- 软门槛 `MEMGUARD_GIB`（默认 1.0）：本机或 worker 可用 `< MEMGUARD_GIB` 且持续 ≥ `MEMGUARD_HOLD_S`（默认 4s）未回升 → 触发；期间任一次采样 ≥ 软门槛即清零并记 WARN（持续时长 + 最低值），不停止容器；默认软门槛必须低于引擎 `FLOOR_HARD_GIB`（2.0）——正常服务期请求/prompt 会使可用内存瞬时回落到 2.0 GiB 左右，不应触发看门狗；
-- 硬门槛 `MEMGUARD_HARD_GIB`（默认 0.5）：本机连续 2 次采样（间隔 0.5 s）或 worker 连续 2 次独立采样 `< MEMGUARD_HARD_GIB` → 立即触发；
+- 软门槛 `MEMGUARD_GIB`（默认 0.5）：本机或 worker 可用 `< MEMGUARD_GIB` 且持续 ≥ `MEMGUARD_HOLD_S`（默认 4s）未回升 → 触发；期间任一次采样 ≥ 软门槛即清零并记 WARN（持续时长 + 最低值），不停止容器；默认软门槛必须低于正常服务期谷值——引擎允许正常服务回落至 `FLOOR_HARD_GIB`（2.0），260K 上下文请求 prefill 瞬时回落约 1.1–1.4 GiB（head 仅 3.42 GiB 基线时实测 2.25 → 0.81 GiB，旧值 1.0 持续 4s 会误杀正在处理的正常请求），故门槛定为 0.5 并配合清单 `VISION_ON_WORKER=1` + `POOL_TOKENS=1048576` 抬高 head 基线；
+- 硬门槛 `MEMGUARD_HARD_GIB`（默认 0.25）：本机连续 2 次采样（间隔 0.5 s）或 worker 连续 2 次独立采样 `< MEMGUARD_HARD_GIB` → 立即触发；
 - 触发后先记录 ERROR 日志（`write_log` + `model_log`），再 `docker kill` 本机 rank0 + ssh `docker kill` rank1（无优雅排空，单次 10s 超时）；容器退出由存活监控走停模型流程，任务结束（存活监控异常详情同时列出 rank0/rank1 状态与 `OOMKilled`，容器日志尾部截断保留最新行）；
 - `MEMGUARD_GIB<=0` 不启动。
 
@@ -502,4 +502,5 @@ spawn tokio 任务（句柄 `AbortHandle` 存 `AppState.tensorfold_watchdog`）�
 | 2026-12-18 | **准备状态/指纹补齐 ref-bundle 戳**：`assets_local_ok` / `tensorfold_setup_status.assets.ready` / `skip4` 要求 `assets-*/ref-bundle.stamp` == 当前内嵌清单哈希，`prepared_fingerprint` 追加 `bundle=<ref_bundle_manifest_hash()>`；内嵌参考树升级后旧资产/旧指纹自动失效并重新生成，避免复用缺 kernel 的旧 `sigs.json`/AOT。前端 `tfNeedsPrepare` 的 Engram 就绪改为仅 `packedR0 && packedR1`（源缓存在打包后已删除），避免每次启动重复执行 `tensorfold_prepare`；§4.4/§4.6/§5.2/§5.3/§5.4/§6 同步 |
 | 2026-12-18 | **修复 `aot-needs` 报 `exact division produced remainder` panic**：上游 `aot_needs.zig` `poolFromEnv` 对 `TF_DSV41_CONTEXT` 做 `@divExact(limit, 256)`（`KV_SPLIT=1` 时再 `@divExact(pages, 2)`），上下文非 256/512 整数倍时触发 Zig panic（通常来自设置页 `launch_params.ctx_size` 自定义值）；`parse_params` 与 `apply_launch_params` 增加倍页校验并给出明确中文报错，§4.2 `CONTEXT` 行同步 |
 | 2026-12-18 | **设置页「最大上下文长度」改为下拉**：固定 256K=`262144` / 512K=`524288`（默认）/ 768K=`786432` / 1M=`1048576` 四档（均为 256/512 整数倍，杜绝自定义非法值触发 `aot-needs` panic）；后端 `DEFAULT_CTX_SIZE` 同步为 `524288`；旧配置非选项值时前端归一到最近选项并静默保存；§4.2 与 README 同步 |
+| 2026-12-18 | **修复 260K 上下文 + 多图请求被看门狗误杀**：现场日志（head 2.25 → 0.81 GiB，worker 3.40 GiB，`warn=1 hard=0.5` 持续 4s）显示请求带 5 张图、`sessions: slot 1 resumed 256320 of 260583 prompt tokens from RAM`，属 2048 行 prefill 的正常瞬时内存回落（约 1.1–1.4 GiB，引擎按 `FLOOR_HARD_GIB`/`PREFILL_PRICE` 正常放行）；head 因承载 vision sidecar（`VISION_ON_WORKER=0`）+ ADM 比 worker 少约 2.3 GiB 基线，叠加回落即跌穿旧软门槛 1.0。清单默认改为 `VISION_ON_WORKER=1`（vision 放 worker）+ `POOL_TOKENS=1048576`（≤1M 池，每 rank 再省约 0.88 GiB），使 head 260K 上下文基线从 2.25 升到约 4.3 GiB、prefill 谷值约 2.9 GiB；看门狗默认门槛降为 `MEMGUARD_GIB=0.5` / `MEMGUARD_HARD_GIB=0.25`（仅最后保护，正常请求谷值不再触发）；同步 §3.3、§4.1、§4.2、§5.6 与 `doc/web-cli.md`；远程 `model.json` 需同步这两项（指纹含 `POOL_TOKENS`，改后再次点「启动」会自动重准备） |
 | 2026-12-18 | **上游配方升级 `v1214` → `v1.4.5`（修复长时间服务后 rank 被终止）**：`build-image.sh` 默认 `DSV41_UPSTREAM_REF=v1.4.5`（补丁 0001–0110，镜像 hash `b8fada8cbca9`），包含 0080 主机程序缓存上限（旧版每个新 `(rows, context bucket)` 图键泄漏 4–6 MB 主机内存，图缓存淘汰不释放，长时间长上下文会话后被 memguard/内核终止）、0079 多流 CUDA 竞态、0094 恢复会话 fail-fast 等修复；同步 vendor 上游 `v1.4.5` 的 `vision_encoder.py`（`{"ping":true}` 健康探针 / 图片 embedding LRU / `--cache-mib`）与 `inference/image_processor.py`；`doc/model.json` `engine_image` 更新为 `tensorfold-dsv41:dsv41-mul1-tp2-b8fada8cbca9`；同时看门狗触发日志改为先落日志再 `docker kill`（避免与存活监控 abort 竞争丢日志），存活监控异常详情同时列出 rank0/rank1 状态与 `OOMKilled`，`truncate_lines` 改为保留日志尾部（最新行） |

@@ -280,9 +280,9 @@ impl Default for TensorfoldParams {
             served_name: String::new(),
             fabric_peer: String::new(),
             min_avail_gib: 110.0,
-            memguard_gib: 1.0,
+            memguard_gib: 0.5,
             memguard_hold_s: 4,
-            memguard_hard_gib: 0.5,
+            memguard_hard_gib: 0.25,
             floor_gib: 3.5,
             floor_hard_gib: 2.0,
             serve_dip_gib: 2.0,
@@ -5996,9 +5996,9 @@ mod tests {
         assert_eq!(p.served_name, "");
         assert_eq!(p.fabric_peer, "");
         assert_eq!(p.min_avail_gib, 110.0);
-        assert_eq!(p.memguard_gib, 1.0);
+        assert_eq!(p.memguard_gib, 0.5);
         assert_eq!(p.memguard_hold_s, 4);
-        assert_eq!(p.memguard_hard_gib, 0.5);
+        assert_eq!(p.memguard_hard_gib, 0.25);
         assert_eq!(p.floor_gib, 3.5);
         assert_eq!(p.floor_hard_gib, 2.0);
         assert_eq!(p.serve_dip_gib, 2.0);

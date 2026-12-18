@@ -228,7 +228,7 @@
         "exclusive_group": "dsv41",
         "vllm_env": [
             "CONTEXT=1048576",
-            "POOL_TOKENS=1572864",
+            "POOL_TOKENS=1048576",
             "PARALLEL=4",
             "MAX_TOKENS=32768",
             "THINKING=1",
@@ -237,7 +237,7 @@
             "KV_SPLIT=0",
             "EXPERT_TOPP=0.85",
             "VISION=1",
-            "VISION_ON_WORKER=0",
+            "VISION_ON_WORKER=1",
             "VISION_MAX_IMAGES=50",
             "VISION_MAX_ROWS=40000",
             "PORT=8888"
