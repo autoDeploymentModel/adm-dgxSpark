@@ -2,7 +2,7 @@
 
 > **唯一施工依据**：面向执行者（AI Agent / 工程师）。按 §8 顺序执行；文件路径、函数 / 命令 / 事件 / 容器 / 挂载名、常量逐字照做，不得跳步、不得自行发明契约。
 > 目标机型：2× DGX Spark（GB10，128 GB 统一内存/台，ARM64 · CUDA 13 · sm_121），CX7 双轨 RoCEv2 直连（默认双轨；第二轨不可达自动降级单轨）。**head = rank 0 = ADM-BE 所在机；worker = rank 1 = `multi_node_args.nodes[1]`**。
-> 上游配方：`https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks`（`main` / tag `v1214`）。
+> 上游配方：`https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks`（`main` / tag `v1.4.5`，补丁 0001–0110）。
 > 状态：**已实现（v1，2026-12-16；2026-12-17 交互简化：取消准备/提示弹窗，启动按钮自动准备+显示阶段状态）**：core 准备/启停与看门狗、双轨设置与一键部署、RPC 38→40、前端卡片自动准备与按钮状态、`scripts/docker/dsv41-tensorfold/build-image.sh` 与内嵌静态资源均已落地；`cargo test --workspace`、`pnpm typecheck` 通过。实现时同次同步 `doc/web-cli-implementation-spec.md`、`doc/model.json`、`doc/web-cli.md`、`AGENTS.md`。
 
 ## 1. 目标与范围
@@ -44,18 +44,18 @@
 | 项 | 值 |
 |---|---|
 | Base 镜像 | `nvcr.io/nvidia/pytorch:26.07-py3` |
-| TensorFold | `https://github.com/ashhart/TensorFold.git` @ `83b5b7f186570f74066f31454b43f499d54a8628`（应用 `zig/patches-upstream/` 全部补丁；pin tag `v1214` 为 0001–0074，以实际检出为准） |
+| TensorFold | `https://github.com/ashhart/TensorFold.git` @ `83b5b7f186570f74066f31454b43f499d54a8628`（应用 `zig/patches-upstream/` 全部补丁；pin tag `v1.4.5` 为 0001–0110，含主机程序缓存上限 0080 / 多流竞态 0079 / 会话恢复 fail-fast 0094 等修复，以实际检出为准） |
 | Zig | `0.17.0`，sha256 `9e8d11661d4ae3bd57702a3832781e23ad151dde5798e16a5ccd503f65234ff8`；mirror `https://zig.linus.dev/zig` |
 | xgrammar | `v0.2.8` @ `97787376faee5ed8466cfad57c99855e4ce2f6aa` |
 | 编解码 | libjpeg-turbo `3.1.4.1`（sha256 `ecae8008…`）、libwebp `1.6.0`（sha256 `e4ab7009…`） |
-| 镜像 tag | `tensorfold-dsv41:dsv41-mul1-tp2-<hash12>`（默认 `v1214` 计算结果为 `c2340e605303`）；`hash12 = sha256(patches-upstream/*.patch + zig/Dockerfile + "$TF_REPO $TF_REF zig-$ZIG_VERSION $ZIG_SHA256 $BASE_IMAGE")` 前 12 位；`LABEL tf.hash=<hash12>` |
+| 镜像 tag | `tensorfold-dsv41:dsv41-mul1-tp2-<hash12>`（`v1.4.5` 计算结果为 `b8fada8cbca9`；旧 `v1214` 为 `c2340e605303`）；`hash12 = sha256(patches-upstream/*.patch + zig/Dockerfile + "$TF_REPO $TF_REF zig-$ZIG_VERSION $ZIG_SHA256 $BASE_IMAGE")` 前 12 位；`LABEL tf.hash=<hash12>` |
 | 资产生成参考 | TensorFold @ `c4646171139ee8a3c38103eaa1699dad226ec12b`；recipe `https://github.com/jayleaton/deepseek-v41-tensorfold-spark.git` @ `c2ff5c723979b258dd40dbbc8177d19b2911ee45`（patches `391d677b300d9b53e64f4265a261c0b329ea58e0`；tools 取 `engine/zig/tools/zig`） |
 | 主权重 | `Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw`（EXL3 `mul1` 2.92 bpw） |
 | Engram | `deepseek-ai/DeepSeek-V4.1-Flash-1214` @ `1589ebaad349c28fa53ee02584ff0b48c1728522`；文件 `model-00047-of-00048.safetensors`（`101535150936` 字节）、`model-00048-of-00048.safetensors`（`101537926640` 字节）、`model.safetensors.index.json`、`config.json`；国内镜像 ModelScope `deepseek-ai/DeepSeek-V4.1-Flash-1214` @ `master`（同名文件大小与 sha256 一致；下载地址 `https://www.modelscope.cn/models/<repo>/resolve/master/<file>`） |
 
 **`scripts/docker/dsv41-tensorfold/build-image.sh` 合同**：可重复执行；克隆/复用上游 pin commit，以上游 `zig/Dockerfile` + `zig/patches-upstream/` 为 context 执行 `docker build`（`--build-arg BASE_IMAGE/TF_REPO/TF_REF/ZIG_VERSION/ZIG_SHA256/ZIG_MIRRORS/IMAGE_HASH`）；`--tag` 可覆盖 tag、`--base` 覆盖基础镜像、`--save` 导出 `<basename>.tar.gz` + `.sha256`、`--push`（可选，GHCR 等）；构建后断言镜像内 `/opt/tensorfold/bin/{tensorfold-dsv41,tf-dsv41,tf-dsv41-token-map,tf-dsv41-assets,tf-dsv41-engram-pack}` 与 `/opt/tensorfold/share/tp_mailbox.fatbin` 存在。镜像含 `PATH=/opt/tensorfold/bin`、`LD_LIBRARY_PATH=/opt/tensorfold/lib`，约 25 GB；构建期依赖 nvcr.io / apt / zig 源 / GitHub / libjpeg / libwebp 网络。
 
-**随仓库静态资源**（`scripts/docker/dsv41-tensorfold/`，`tensorfold.rs` 用 `include_str!` / `include_bytes!` 编译进二进制，**不依赖运行期安装目录**）：`seccomp-io-uring.json`（上游 `scripts/seccomp-io-uring.json` 原样）、`vision/{vision_encoder.py,video_frames.py,inference/{config.json,image_processor.py,vision.py}}`（上游 `tools/vision/` 原样）、`NOTICE`（保留 Apache-2.0 归属）。
+**随仓库静态资源**（`scripts/docker/dsv41-tensorfold/`，`tensorfold.rs` 用 `include_str!` / `include_bytes!` 编译进二进制，**不依赖运行期安装目录**）：`seccomp-io-uring.json`（上游 `scripts/seccomp-io-uring.json` 原样）、`vision/{vision_encoder.py,video_frames.py,inference/{config.json,image_processor.py,vision.py}}`（上游 `v1.4.5` `tools/vision/` 原样，含 `{"ping":true}` 健康探针与 EXIF 方向处理；旧 `v1214` 侧车缺 ping 会与引擎 0087 健康检查不兼容）、`NOTICE`（保留 Apache-2.0 归属）。
 
 ### 3.2 权重 / Engram / 资产
 
@@ -395,7 +395,7 @@ spawn tokio 任务（句柄 `AbortHandle` 存 `AppState.tensorfold_watchdog`）�
 - 本机每 0.5 s 读 `/proc/meminfo` 的 `MemAvailable`（kB→GiB）；worker 由独立采样任务每 2 s 经 `ssh_run "awk '/^MemAvailable:/ {printf \"%.1f\", \$2/1048576}' /proc/meminfo"`（超时 5s）读取，读数超过 10 s 视为过期不参与判定（SSH 失败不折算成低内存）；
 - 软门槛 `MEMGUARD_GIB`（默认 1.0）：本机或 worker 可用 `< MEMGUARD_GIB` 且持续 ≥ `MEMGUARD_HOLD_S`（默认 4s）未回升 → 触发；期间任一次采样 ≥ 软门槛即清零并记 WARN（持续时长 + 最低值），不停止容器；默认软门槛必须低于引擎 `FLOOR_HARD_GIB`（2.0）——正常服务期请求/prompt 会使可用内存瞬时回落到 2.0 GiB 左右，不应触发看门狗；
 - 硬门槛 `MEMGUARD_HARD_GIB`（默认 0.5）：本机连续 2 次采样（间隔 0.5 s）或 worker 连续 2 次独立采样 `< MEMGUARD_HARD_GIB` → 立即触发；
-- 触发后先 `docker kill` 本机 rank0 + ssh `docker kill` rank1（无优雅排空，单次 10s 超时），再记录 ERROR 日志（`write_log` + `model_log`）；容器退出由存活监控走停模型流程，任务结束；
+- 触发后先记录 ERROR 日志（`write_log` + `model_log`），再 `docker kill` 本机 rank0 + ssh `docker kill` rank1（无优雅排空，单次 10s 超时）；容器退出由存活监控走停模型流程，任务结束（存活监控异常详情同时列出 rank0/rank1 状态与 `OOMKilled`，容器日志尾部截断保留最新行）；
 - `MEMGUARD_GIB<=0` 不启动。
 
 ### 5.7 DGX 直连一键部署双轨扩展（`crates/adm-core/src/pages/dgx_deploy.rs`）
@@ -501,3 +501,4 @@ spawn tokio 任务（句柄 `AbortHandle` 存 `AppState.tensorfold_watchdog`）�
 | 2026-12-18 | **准备状态/指纹补齐 ref-bundle 戳**：`assets_local_ok` / `tensorfold_setup_status.assets.ready` / `skip4` 要求 `assets-*/ref-bundle.stamp` == 当前内嵌清单哈希，`prepared_fingerprint` 追加 `bundle=<ref_bundle_manifest_hash()>`；内嵌参考树升级后旧资产/旧指纹自动失效并重新生成，避免复用缺 kernel 的旧 `sigs.json`/AOT。前端 `tfNeedsPrepare` 的 Engram 就绪改为仅 `packedR0 && packedR1`（源缓存在打包后已删除），避免每次启动重复执行 `tensorfold_prepare`；§4.4/§4.6/§5.2/§5.3/§5.4/§6 同步 |
 | 2026-12-18 | **修复 `aot-needs` 报 `exact division produced remainder` panic**：上游 `aot_needs.zig` `poolFromEnv` 对 `TF_DSV41_CONTEXT` 做 `@divExact(limit, 256)`（`KV_SPLIT=1` 时再 `@divExact(pages, 2)`），上下文非 256/512 整数倍时触发 Zig panic（通常来自设置页 `launch_params.ctx_size` 自定义值）；`parse_params` 与 `apply_launch_params` 增加倍页校验并给出明确中文报错，§4.2 `CONTEXT` 行同步 |
 | 2026-12-18 | **设置页「最大上下文长度」改为下拉**：固定 256K=`262144` / 512K=`524288`（默认）/ 768K=`786432` / 1M=`1048576` 四档（均为 256/512 整数倍，杜绝自定义非法值触发 `aot-needs` panic）；后端 `DEFAULT_CTX_SIZE` 同步为 `524288`；旧配置非选项值时前端归一到最近选项并静默保存；§4.2 与 README 同步 |
+| 2026-12-18 | **上游配方升级 `v1214` → `v1.4.5`（修复长时间服务后 rank 被终止）**：`build-image.sh` 默认 `DSV41_UPSTREAM_REF=v1.4.5`（补丁 0001–0110，镜像 hash `b8fada8cbca9`），包含 0080 主机程序缓存上限（旧版每个新 `(rows, context bucket)` 图键泄漏 4–6 MB 主机内存，图缓存淘汰不释放，长时间长上下文会话后被 memguard/内核终止）、0079 多流 CUDA 竞态、0094 恢复会话 fail-fast 等修复；同步 vendor 上游 `v1.4.5` 的 `vision_encoder.py`（`{"ping":true}` 健康探针 / 图片 embedding LRU / `--cache-mib`）与 `inference/image_processor.py`；`doc/model.json` `engine_image` 更新为 `tensorfold-dsv41:dsv41-mul1-tp2-b8fada8cbca9`；同时看门狗触发日志改为先落日志再 `docker kill`（避免与存活监控 abort 竞争丢日志），存活监控异常详情同时列出 rank0/rank1 状态与 `OOMKilled`，`truncate_lines` 改为保留日志尾部（最新行） |

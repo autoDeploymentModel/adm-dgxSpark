@@ -19,8 +19,10 @@ Over it the reply is {"ok": false, "code": "too_many_rows", "error"} and encodin
 """
 
 import argparse
+from collections import OrderedDict
 import gc
 import hashlib
+import io
 import json
 import os
 import socket
@@ -52,15 +54,19 @@ p.add_argument("--max-bytes", type=int, default=32 << 20)  # per fetched image
 p.add_argument("--max-video-bytes", type=int, default=128 << 20)
 p.add_argument("--video-timeout-s", type=float, default=60)
 p.add_argument("--idle-unload-s", type=float, default=0)   # 0: keep the weights resident
+p.add_argument("--cache-mib", type=int, default=int(os.environ.get("VISION_EMBED_CACHE_MIB") or "0"))  # 0: disable CPU LRU
 a = p.parse_args()
 
-_inf_dir = os.path.join(a.model, "inference")
-if not os.path.isdir(_inf_dir):
-    _inf_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "inference")
-sys.path.insert(0, _inf_dir)
-import image_processor as ip  # noqa: E402  (the checkpoint's own code)
+_repo_inf = os.path.join(os.path.dirname(os.path.abspath(__file__)), "inference")
+_model_inf = os.path.join(a.model, "inference")
+# Prefer the recipe's image_processor (carries EXIF orientation handling) while allowing checkpoint-local vision.py.
+sys.path.insert(0, _repo_inf)
+import image_processor as ip  # noqa: E402
+if os.path.isdir(_model_inf) and os.path.abspath(_model_inf) != os.path.abspath(_repo_inf):
+    sys.path.insert(0, _model_inf)
 import vision as _vision  # noqa: E402
 from vision import Aligner, ViT  # noqa: E402
+print(f"[vision_encoder] image_processor={ip.__file__} vision={_vision.__file__}", flush=True)
 
 # The reference calls scaled_dot_product_attention on 3D strided views ([heads, n, d] after a
 # transpose), which only the MATH backend takes (42 ms per layer at 3.8k patches on GB10). The same
@@ -83,7 +89,11 @@ class _FShim:
 if os.environ.get("VISION_SDPA_REF", "0") != "1":
     _vision.F = _FShim()
 
-cfg = json.load(open(os.path.join(_inf_dir, "config.json")))
+_cfg_path = os.path.join(_model_inf, "config.json")
+if not os.path.isfile(_cfg_path):
+    _cfg_path = os.path.join(_repo_inf, "config.json")
+with open(_cfg_path) as _cf:
+    cfg = json.load(_cf)
 args = SimpleNamespace(**cfg)
 assert args.vision_n_layers > 0
 
@@ -91,6 +101,34 @@ _model = None
 _lock = threading.Lock()
 _video_lock = threading.Lock()
 _last = time.time()
+_cache = OrderedDict()  # sha256 digest -> (rows, hash_u64, grid, bf16_bytes)
+_cache_bytes = 0
+_cache_max_bytes = max(0, a.cache_mib) << 20
+
+
+def _cache_clear():
+    """Drop all cached embeddings (caller holds `_lock`)."""
+    global _cache_bytes
+    _cache.clear()
+    _cache_bytes = 0
+
+
+def _cache_put(key, entry):
+    """Store an encoded image span in the bounded CPU LRU cache (caller holds `_lock`)."""
+    global _cache_bytes
+    if _cache_max_bytes <= 0:
+        return
+    size = len(entry[3])
+    if size > _cache_max_bytes:
+        return
+    old = _cache.pop(key, None)
+    if old is not None:
+        _cache_bytes -= len(old[3])
+    while _cache and _cache_bytes + size > _cache_max_bytes:
+        _, ev = _cache.popitem(last=False)
+        _cache_bytes -= len(ev[3])
+    _cache[key] = entry
+    _cache_bytes += size
 
 
 def log(*x):
@@ -205,8 +243,9 @@ def decode_videos(req):
     with _video_lock:
         for record in videos:
             count = record.get("max_frames", 32)
-            if not isinstance(count, int) or isinstance(count, bool) or not 1 <= count <= a.max_images:
-                raise MediaError("max_frames must be an integer between 1 and %d" % a.max_images)
+            if not isinstance(count, int) or isinstance(count, bool) or count < 1:
+                raise MediaError("max_frames must be a positive integer")
+            # The default of 32 can exceed --max-images. The shared budget already includes that cap.
             count = min(count, budget // len(videos))
             raw = fetch_video(record)
             with tempfile.TemporaryDirectory(prefix="vision-video-") as tmp:
@@ -293,11 +332,28 @@ def handle(req):
         raise ValueError("between 1 and %d images per request" % a.max_images)
     limit, total = row_limit(req), 0
     out, blobs = [], []
+    did_cuda = False
     with _lock:
         try:
             for k, r in enumerate(recs, 1):
                 t0 = time.time()
                 raw = fetch(r)
+                h = hashlib.sha256(raw).digest()
+                cached = _cache.get(h) if _cache_max_bytes > 0 else None
+                if cached is not None:
+                    rows, hash_u64, g, blob = cached
+                    total += rows
+                    if total > limit:
+                        raise TooManyRows("at most %d image tokens per request; the first %d of %d images already take %d"
+                                          % (limit, k, len(recs), total))
+                    _cache.move_to_end(h)
+                    ms = 1e3 * (time.time() - t0)
+                    blobs.append(blob)
+                    out.append({"rows": rows, "hash": hash_u64, "grid": g, "ms": round(ms, 1),
+                                "bytes": len(raw)})
+                    log(f"image {len(raw)} B -> {g[2]}x{g[3]} tokens ({rows} rows) in {ms:.0f} ms (cached)")
+                    continue
+                did_cuda = True
                 patches, types, grid = measure(raw)
                 total += types.numel()
                 if total > limit:  # stop here, before the ViT runs on this image: it and the rest are never encoded
@@ -307,16 +363,19 @@ def handle(req):
                 assert span.shape[0] == types.numel(), (span.shape, types.numel())
                 torch.cuda.synchronize()
                 ms = 1e3 * (time.time() - t0)
-                blobs.append(span.view(torch.int16).cpu().numpy().tobytes())
+                blob = span.view(torch.int16).cpu().numpy().tobytes()
                 rows = span.shape[0]
                 del patches, types, span
-                h = hashlib.sha256(raw).digest()
-                out.append({"rows": rows, "hash": int.from_bytes(h[:8], "little"), "grid": g, "ms": round(ms, 1),
+                hash_u64 = int.from_bytes(h[:8], "little")
+                _cache_put(h, (rows, hash_u64, g, blob))
+                blobs.append(blob)
+                out.append({"rows": rows, "hash": hash_u64, "grid": g, "ms": round(ms, 1),
                             "bytes": len(raw)})
                 log(f"image {len(raw)} B -> {g[2]}x{g[3]} tokens ({rows} rows) in {ms:.0f} ms")
         finally:
-            gc.collect()
-            torch.cuda.empty_cache()
+            if did_cuda:
+                gc.collect()
+                torch.cuda.empty_cache()
     return out, b"".join(blobs)
 
 
@@ -343,6 +402,11 @@ class H(socketserver.BaseRequestHandler):
                 return
             try:
                 req = json.loads(recv_exact(s, n))
+                if req == {"ping": True}:
+                    # Never take the encoder or decoder locks or extend the idle unload timer.
+                    pong = b'{"ok":true}'
+                    s.sendall(struct.pack("<I", len(pong)) + pong + struct.pack("<Q", 0))
+                    continue
                 if "videos" in req:
                     try:
                         hdr, data = {"ok": True, "videos": decode_videos(req)}, b""
@@ -376,14 +440,41 @@ def unloader():
         with _lock:
             if _model is not None and time.time() - _last > a.idle_unload_s:
                 _model = None
+                _cache_clear()
                 torch.cuda.empty_cache()
                 log("idle: weights unloaded")
 
 
-if __name__ == "__main__":
+def warmup():
+    """Exercise the encoder and host copy without a client request or a cached response."""
+    buf = io.BytesIO()
+    Image.new("RGB", (640, 480)).save(buf, format="PNG")
+    span, _ = encode(*measure(buf.getvalue()))
+    torch.cuda.synchronize()
+    span.view(torch.int16).cpu().numpy().tobytes()
+    return span.shape[0]
+
+
+def main():
+    global _last
     if os.environ.get("VISION_PRELOAD", "0") == "1":
         load()
+        if os.environ.get("VISION_WARMUP", "0") == "1":
+            from concurrent.futures import ThreadPoolExecutor
+
+            # Like a request, run on a short-lived thread. Propagate failures before binding.
+            t0 = time.time()
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                rows = pool.submit(warmup).result()
+            gc.collect()
+            torch.cuda.empty_cache()
+            _last = time.time()
+            log(f"vision warmup complete: {rows} rows in {_last - t0:.2f} s")
     threading.Thread(target=unloader, daemon=True).start()
     srv = S((a.host, a.port), H)
     log(f"listening on {a.host}:{a.port}")
     srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

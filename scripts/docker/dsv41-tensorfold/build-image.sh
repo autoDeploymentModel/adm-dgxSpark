@@ -2,7 +2,8 @@
 # 构建 DeepSeek-V4.1-Flash-1214 双机 TensorFold（EXL3 mul1 · TP=2 · sm_121）推理引擎镜像。
 #
 # 合同（doc/deepseek-v41-flash-1214-dual-node-deploy-plan.md §3.1 / §3.4）：
-#   - 可重复执行；克隆/复用上游 pin commit（默认 tag v1214），以上游 zig/Dockerfile +
+#   - 可重复执行；克隆/复用上游 pin commit（默认 tag v1.4.5，含补丁 0001–0110，修复 0080 主机程序缓存泄漏 /
+#     0079 多流 CUDA 竞态 / 0094 会话恢复 fail-fast 等），以上游 zig/Dockerfile +
 #     zig/patches-upstream/ 为构建上下文执行 docker build（--build-arg BASE_IMAGE/TF_REPO/TF_REF/
 #     ZIG_VERSION/ZIG_SHA256/ZIG_MIRRORS/IMAGE_HASH）。
 #   - 默认只在**本机**产出镜像 `tensorfold-dsv41:dsv41-mul1-tp2-<hash12>`，不依赖 registry、不推送。
@@ -13,7 +14,7 @@
 #
 # 环境变量（可选）：
 #   DSV41_UPSTREAM_REPO  上游配方仓库（默认 https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks.git）
-#   DSV41_UPSTREAM_REF   上游 pin ref（默认 v1214）
+#   DSV41_UPSTREAM_REF   上游 pin ref（默认 v1.4.5）
 #   DSV41_UPSTREAM_DIR   上游源码缓存目录（默认 $HOME/.cache/adm-dsv41-upstream）
 #   DOCKER_PLATFORM      构建平台（默认 linux/arm64）
 #   DSV41_BUILD_NETWORK  docker build 的 --network（Linux 默认 host，便于 RUN 访问宿主机 127.0.0.1 代理；置空关闭）
@@ -22,7 +23,7 @@ set -euo pipefail
 export LC_ALL=C
 
 UPSTREAM_REPO="${DSV41_UPSTREAM_REPO:-https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks.git}"
-UPSTREAM_REF="${DSV41_UPSTREAM_REF:-v1214}"
+UPSTREAM_REF="${DSV41_UPSTREAM_REF:-v1.4.5}"
 UPSTREAM_DIR="${DSV41_UPSTREAM_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/adm-dsv41-upstream}"
 DOCKER_PLATFORM="${DOCKER_PLATFORM:-linux/arm64}"
 if [ "${DSV41_BUILD_NETWORK+x}" = "x" ]; then

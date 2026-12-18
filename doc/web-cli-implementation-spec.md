@@ -538,7 +538,7 @@ export function onAuthLost(cb)                 // 401 时回调（用于弹登�
 | P3 | ✅ 完成 | hwinfo 自实现；test_ui 并入主服务；pid/信号退出；`src-tauri/` 已删除 |
 | P4 | ✅ 完成 | CLI 全量子命令 + Bearer 鉴权 + `doctor`/`token`/`service` |
 | P5 | ✅ 完成 | CI 改 cargo 构建 + tar.gz（仅二进制）；AGENTS.md / README / doc/web-cli.md 重写 |
-| TensorFold 双机 | ✅ 完成（2026-12-16；2026-12-17 交互简化） | `engine=tensorfold` 落地 DeepSeek-V4.1-Flash-1214 双机 TP=2：设置双轨 RoCEv2、`dgx_deploy` 双轨扩展、`pages/tensorfold.rs` 准备/启停/看门狗、RPC 38→40、前端卡片「启动」自动准备（未完成项直接执行 `tensorfold_prepare`）与按钮阶段状态（无弹窗）、`build-image.sh` 与静态资源；`cargo test --workspace`、`pnpm typecheck` 全绿；规格见 `doc/deepseek-v41-flash-1214-dual-node-deploy-plan.md` |
+| TensorFold 双机 | ✅ 完成（2026-12-16；2026-12-17 交互简化；2026-12-18 上游升级 v1.4.5 / 看门狗与诊断加固） | `engine=tensorfold` 落地 DeepSeek-V4.1-Flash-1214 双机 TP=2：设置双轨 RoCEv2、`dgx_deploy` 双轨扩展、`pages/tensorfold.rs` 准备/启停/看门狗、RPC 38→40、前端卡片「启动」自动准备（未完成项直接执行 `tensorfold_prepare`）与按钮阶段状态（无弹窗）、`build-image.sh` 与静态资源；`cargo test --workspace`、`pnpm typecheck` 全绿；上游镜像 pin 升级 `v1.4.5`（hash `b8fada8cbca9`，修复 0080 主机程序缓存泄漏等）并同步 vendor vision sidecar；规格见 `doc/deepseek-v41-flash-1214-dual-node-deploy-plan.md` |
 
 P0 验证结果（Windows / debug 构建）：
 - `cargo check --workspace` 通过；`cargo test -p adm-core` 23 passed；`pnpm typecheck` 通过

@@ -1180,9 +1180,13 @@ fn tf_log(ctx: &Arc<Ctx>, model_id: &str, level: &str, line: &str) {
 
 fn truncate_lines(s: &str, n: usize) -> String {
     let t = tail_lines(s.trim(), n);
-    let mut out: String = t.chars().take(2000).collect();
-    if t.chars().count() > 2000 {
-        out.push_str(" …");
+    let count = t.chars().count();
+    if count <= 2000 {
+        return t;
+    }
+    let mut out = String::from("…");
+    for ch in t.chars().skip(count - 1999) {
+        out.push(ch);
     }
     out
 }
@@ -3059,6 +3063,42 @@ async fn remote_container_logs_tail(
     }
 }
 
+async fn local_container_oom_killed(container: &str) -> bool {
+    matches!(
+        docker_local(
+            &["inspect", "-f", "{{.State.OOMKilled}}", container],
+            Duration::from_secs(5),
+        )
+        .await,
+        Ok((true, out, _)) if out.trim() == "true"
+    )
+}
+
+async fn remote_container_oom_killed(
+    node: &NodeInfo,
+    key: Option<&str>,
+    dk: &str,
+    container: &str,
+) -> bool {
+    let cmd = format!(
+        "{} inspect -f '{{{{.State.OOMKilled}}}}' {} 2>/dev/null",
+        dk,
+        sh_quote(container)
+    );
+    matches!(
+        ssh_run(
+            &node.ip,
+            &node.ssh_user,
+            node.ssh_port,
+            key,
+            &cmd,
+            Duration::from_secs(8),
+        )
+        .await,
+        Ok((true, out, _)) if out.trim() == "true"
+    )
+}
+
 // ===== 准备流水线（tensorfold_prepare，幂等）=====
 
 async fn prepare_step0_preflight(
@@ -4505,6 +4545,19 @@ fn spawn_watchdog(
                 }
                 MemGuardEvent::Trigger { hard } => {
                     let wv = fmt_worker_gib(worker_v);
+                    let msg = if hard {
+                        format!(
+                            "内存看门狗触发：可用内存低于硬门槛（head {:.2} GiB / worker {} GiB；hard={} 连续 2 次采样）→ docker kill 两 rank 容器",
+                            head_v, wv, hard_gib
+                        )
+                    } else {
+                        format!(
+                            "内存看门狗触发：可用内存低于软门槛持续 {}s（head {:.2} GiB / worker {} GiB；warn={} hard={}）→ docker kill 两 rank 容器",
+                            hold_s, head_v, wv, warn_gib, hard_gib
+                        )
+                    };
+                    logger::write_log("ERROR", "TENSORFOLD", &format!("[{}] {}", mid, msg));
+                    logger::model_log(&app_c, &mid, "ERROR", "TENSORFOLD", &msg, "stderr");
                     let _ = tokio::time::timeout(
                         Duration::from_secs(10),
                         crate::common::utils::platform::docker_cmd_tokio()
@@ -4521,19 +4574,6 @@ fn spawn_watchdog(
                         Duration::from_secs(10),
                     )
                     .await;
-                    let msg = if hard {
-                        format!(
-                            "内存看门狗触发：可用内存低于硬门槛（head {:.2} GiB / worker {} GiB；hard={} 连续 2 次采样）→ docker kill 两 rank 容器",
-                            head_v, wv, hard_gib
-                        )
-                    } else {
-                        format!(
-                            "内存看门狗触发：可用内存低于软门槛持续 {}s（head {:.2} GiB / worker {} GiB；warn={} hard={}）→ docker kill 两 rank 容器",
-                            hold_s, head_v, wv, warn_gib, hard_gib
-                        )
-                    };
-                    logger::write_log("ERROR", "TENSORFOLD", &format!("[{}] {}", mid, msg));
-                    logger::model_log(&app_c, &mid, "ERROR", "TENSORFOLD", &msg, "stderr");
                     break;
                 }
             }
@@ -4706,7 +4746,12 @@ fn spawn_liveness_task(
                 Ok(o) if o.status.success() => {
                     let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
                     if s.contains("Exited") || s.contains("Dead") {
-                        rank0_bad = Some(format!("head rank0 容器异常退出（{}）", s));
+                        let oom = local_container_oom_killed(&rank0_c).await;
+                        rank0_bad = Some(format!(
+                            "head rank0 容器异常退出（{}{}）",
+                            s,
+                            if oom { "，OOMKilled=true" } else { "" }
+                        ));
                     } else if s.is_empty() {
                         rank0_bad = Some("head rank0 容器已不存在".to_string());
                     }
@@ -4733,7 +4778,13 @@ fn spawn_liveness_task(
                     rank1_probe_fail = 0;
                     let s = out.trim();
                     if s.contains("Exited") || s.contains("Dead") {
-                        rank1_bad = Some(format!("worker rank1 容器异常退出（{}）", s));
+                        let oom =
+                            remote_container_oom_killed(&node_c, key_ref, &dk_c, &rank1_c).await;
+                        rank1_bad = Some(format!(
+                            "worker rank1 容器异常退出（{}{}）",
+                            s,
+                            if oom { "，OOMKilled=true" } else { "" }
+                        ));
                     } else if s.is_empty() {
                         rank1_bad = Some("worker rank1 容器已不存在".to_string());
                     }
@@ -4768,7 +4819,19 @@ fn spawn_liveness_task(
                 .clone()
                 .or(rank0_bad.clone())
                 .unwrap_or_else(|| "容器异常退出".to_string());
-            let mut detail = reason.clone();
+            let mut detail = String::new();
+            if let Some(r0) = &rank0_bad {
+                detail.push_str(r0);
+            }
+            if let Some(r1) = &rank1_bad {
+                if !detail.is_empty() {
+                    detail.push('；');
+                }
+                detail.push_str(r1);
+            }
+            if detail.is_empty() {
+                detail = reason.clone();
+            }
             if rank0_bad.is_some() {
                 let tail = local_container_logs_tail(&rank0_c).await;
                 if !tail.is_empty() {
@@ -6388,6 +6451,20 @@ mod tests {
             Some(100.5)
         );
         assert_eq!(parse_mem_available_gib("MemTotal: 1 kB"), None);
+    }
+
+    #[test]
+    fn truncate_lines_keeps_latest_end() {
+        let mut s = String::new();
+        for i in 1..=200 {
+            s.push_str(&format!("line-{:04} {}\n", i, "x".repeat(40)));
+        }
+        let out = truncate_lines(&s, 50);
+        assert!(out.starts_with('…'));
+        assert!(out.contains("line-0200"));
+        assert!(!out.contains("line-0100"));
+        assert!(out.chars().count() <= 2000);
+        assert_eq!(truncate_lines("a\nb\nc", 50), "a\nb\nc");
     }
 
     #[test]
