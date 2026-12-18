@@ -196,13 +196,13 @@ docker run --rm --entrypoint tf-dsv41 "tensorfold-dsv41:dsv41-mul1-tp2-$HASH" --
 }
 ```
 
-`model_download_files` 只放主权重仓库（走现有 `download_model` → `<data>/models/<model_id>`）；Engram 由 `tensorfold_prepare` 单独下载。无 `hidden_in_list`；`vllm_flags` / `vllm_extra_mounts` 忽略。
+`model_download_files` 只放主权重仓库（走现有 `download_model` → `<data>/models/<model_id>`）；Engram 由 `tensorfold_prepare` 单独下载。无 `hidden_in_list`；`vllm_flags` / `vllm_extra_mounts` 忽略。设置页「模型启动参数」的 `launch_params.port` / `launch_params.ctx_size` 优先于清单 `PORT` / `CONTEXT`（见 §4.2）。
 
 ### 4.2 `vllm_env` 可配置白名单（KEY=上游 `config.sh` 同名；缺省 = 内置默认）
 
 | KEY | 默认 | 校验 / 映射 |
 |---|---|---|
-| `CONTEXT` | `1048576` | 正整数，≤ 1048576；→ `TF_DSV41_CONTEXT` + rank0 `--context`；**指纹项** |
+| `CONTEXT` | `1048576` | 正整数，≤ 1048576；→ `TF_DSV41_CONTEXT` + rank0 `--context`；**指纹项**；设置页 `launch_params.ctx_size`（>0 且 ≤1048576）覆盖此值（资产目录 `assets-<model_id>-ctx<CONTEXT>` 随生效值变化，改上下文后需重新准备） |
 | `POOL_TOKENS` | `1572864` | 正整数；→ `TF_DSV41_POOL_TOKENS`；**指纹项** |
 | `PARALLEL` | `4` | 1–16；→ `TF_DSV41_SLOTS` + rank0 `--parallel`；**指纹项** |
 | `MAX_TOKENS` | `32768` | 正整数；rank0 `--max-tokens` |
@@ -215,7 +215,7 @@ docker run --rm --entrypoint tf-dsv41 "tensorfold-dsv41:dsv41-mul1-tp2-$HASH" --
 | `VISION_ON_WORKER` | `0` | `0\|1`；sidecar 放 worker |
 | `VISION_MAX_IMAGES` | `50` | 正整数 |
 | `VISION_MAX_ROWS` | `40000` | 正整数 |
-| `PORT` | `8888` | 1–65535；**以清单为准**（忽略 `LaunchParams.port`）；须 ≠ `dist_init_port` |
+| `PORT` | `8888` | 1–65535；→ rank0 `--port`；**设置页 `launch_params.port`（>0；缺省/0 回落 8000）覆盖此值**；须 ≠ `dist_init_port` |
 | `SERVED_NAME` | `model_id` | 非空字符串；rank0 `--name` / 冒烟 `model` 字段 |
 | `FABRIC_PEER` | `""` | worker CX7 地址覆盖（空=自动探测） |
 | `MIN_AVAIL_GIB` | `110` | 数（f64） |
@@ -242,7 +242,7 @@ docker run --rm --entrypoint tf-dsv41 "tensorfold-dsv41:dsv41-mul1-tp2-$HASH" --
 | 参考树 | `<data>/tensorfold/refs/{tf-<rev8>,tools-<rev8>}/` | — | 构建期只读 |
 
 - `<rev8>` = `1589ebaa`（Engram rev 前 8 位）。容器名：`adm-tensorfold-<model_id>-rank-0`（head）、`adm-tensorfold-<model_id>-rank-1`（worker）、`adm-tensorfold-<model_id>-vision`（head 或 worker）。
-- 端口：模型 `PORT`（默认 8888）；TP 握手 `multi_node_args.dist_init_port`（默认 9090）；vision 固定 `18950`。
+- 端口：模型服务端口取设置页 `launch_params.port`（缺省 8000，覆盖清单 `PORT`）；TP 握手 `multi_node_args.dist_init_port`（默认 9090）；vision 固定 `18950`。
 
 ### 4.4 RPC（新增 2 个；注册到 `adm-server/src/rpc.rs`，命令数 38 → 40）
 
@@ -350,7 +350,7 @@ docker run --rm --entrypoint tf-dsv41 "tensorfold-dsv41:dsv41-mul1-tp2-$HASH" --
 
 ### 5.3 启动（`start_tensorfold_dual_node`）
 
-1. `state.try_begin_start()` + `StartGuard`；`running_process` 为空；`tensorfold_busy` 为空；读 `mn = Settings.multi_node_args`（校验 2 节点、`nodes[0].is_self`）+ 解析 `vllm_env` + `engine_image`（缺失报错）；校验 `PORT != dist_init_port`；`prepared` 指纹一致（不一致 → Err「启动前准备未完成（prepared 指纹未就绪或不匹配），请重新点击「启动」自动准备」）。
+1. `state.try_begin_start()` + `StartGuard`；`running_process` 为空；`tensorfold_busy` 为空；读 `mn = Settings.multi_node_args`（校验 2 节点、`nodes[0].is_self`）+ 解析 `vllm_env` + 应用设置页 `launch_params`（端口 / 上下文覆盖清单，与 `tensorfold_setup_status` / `tensorfold_prepare` 同源，保证指纹与资产目录一致）+ `engine_image`（缺失报错）；校验端口 `!= dist_init_port`；`prepared` 指纹一致（不一致 → Err「启动前准备未完成（prepared 指纹未就绪或不匹配），请重新点击「启动」自动准备」）。
 2. 镜像预检：本机 + worker `docker image inspect <image>` 必须存在（不拉取）。
 3. 写/同步小文件：内嵌 seccomp → head state 目录 + scp 到 worker state（chmod 600）；rank-secret 不存在则生成（32 随机字节 base64，mode 600）+ scp 到 worker + chmod 700 目录；vision 内嵌文件写到 `<data>/tensorfold/vision/`（`VISION_ON_WORKER=1` 时同步 worker）。
 4. 链路探测（§5.5，默认双轨；读 `mn.dual_rail`）→ 得 head/worker 源地址、主网卡、HCA 列表（主轨 + 探活后的第二轨）与 GID index；`TF_TP_MASTER` = head 源地址（`FABRIC_PEER` 非空时以它作为对端起始地址参与探测）；第二轨不可达 WARN 并降级单轨（不阻断启动）。

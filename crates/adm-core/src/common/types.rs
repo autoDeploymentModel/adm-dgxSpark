@@ -23,7 +23,7 @@ pub struct ModelStatus {
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct LaunchParams {
     pub ctx_size: Option<i32>,
-    /// 监听端口（仅作为历史配置兼容入口；UI 已不再允许修改，后端始终使用 5678）
+    /// 监听端口（设置页「模型启动参数」；缺省/0 时各引擎回落默认端口）
     pub port: Option<u16>,
     /// 监听地址，如 "127.0.0.1" / "0.0.0.0"
     pub host: Option<String>,

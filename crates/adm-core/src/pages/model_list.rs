@@ -5574,6 +5574,7 @@ async fn start_model_inner(
             app,
             state,
             model_id,
+            params,
             vllm_env.as_deref(),
             effective_image,
         )

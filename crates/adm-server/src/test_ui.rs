@@ -146,6 +146,9 @@ async fn proxy_to_model(req: Request<Body>) -> Response<Body> {
         header::ACCEPT_ENCODING,
         header::TRANSFER_ENCODING,
         header::UPGRADE,
+        // Host 被改写为 127.0.0.1:<模型端口>，浏览器带来的 Origin（主服务地址）会被 vLLM 等
+        // 按「Origin 与 Host 不一致」拒绝；代理即受信服务端客户端，去掉 Origin 即可
+        header::ORIGIN,
     ] {
         forward_headers.remove(key);
     }
@@ -676,9 +679,16 @@ mod tests {
             )
             .route(
                 "/v1/chat/completions",
-                post(move |body: String| {
+                post(move |headers: axum::http::HeaderMap, body: String| {
                     let seen = seen_body_clone.clone();
                     async move {
+                        // 模拟 vLLM：Origin 与 Host 不匹配时直接 400
+                        if headers.get(header::ORIGIN).is_some() {
+                            return json_error(
+                                StatusCode::BAD_REQUEST,
+                                "Origin header does not match this server; use --allowed-origin ORIGIN for a trusted origin",
+                            );
+                        }
                         *seen.lock().unwrap() = Some(body);
                         let stream = futures_util::stream::iter(vec![
                         Ok::<_, std::io::Error>(axum::body::Bytes::from_static(
@@ -780,10 +790,12 @@ mod tests {
         assert!(!sw.contains("precacheAndRoute"), "SW 不应再缓存静态资源/API");
 
         // 4) /v1/* 透传（含 SSE 流式响应 + timings 合成）
+        // 浏览器 POST 会带 Origin（主服务地址），代理不得透传给按 Host 校验 Origin 的上游
         let resp = client.get(format!("{}/v1/models", base)).send().await.unwrap();
         assert_eq!(resp.status(), 200);
         let resp = client
             .post(format!("{}/v1/chat/completions", base))
+            .header(header::ORIGIN, "http://192.168.1.20:7788")
             .json(&serde_json::json!({
                 "model": "mock-7b",
                 "stream": true,
@@ -793,7 +805,7 @@ mod tests {
             .send()
             .await
             .unwrap();
-        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.status(), 200, "代理应剥离 Origin，避免上游按 Origin/Host 不一致拒绝");
 
         // 4a) 标准 OpenAI 请求只补 usage，不修改显式 max_tokens
         let echoed = seen_body.lock().unwrap().clone().unwrap_or_default();

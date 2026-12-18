@@ -342,6 +342,7 @@ pub async fn download_model(ctx: &Ctx, args: DownloadModelArgs) -> Result<(), Ap
 
 - HTTP 部分（`handle_any`、`static_file`、`proxy_to_model`、`UI_DIR`）位于 `crates/adm-server/src/test_ui.rs`，显式挂载 `/test-ui`、`/test-ui/`、`/test-ui/{*rest}` 与根路径 `/v1/*`。
 - 静态页为原生 HTML/CSS/ESM，只发送标准 OpenAI `chat/completions` 请求；不再使用 llama.cpp `/props` 或 llama-ui。
+- 代理转发前剥离 `Host`、`Origin` 等头：`Host` 由目标 URL 重写为 `127.0.0.1:<模型端口>`，浏览器 POST 携带的 `Origin`（主服务地址）若透传会被 vLLM 按「Origin 与 Host 不一致」400 拒绝（`Origin header does not match this server`）。
 - 监听：不再单独 bind 端口，`start_test_ui` 返回主服务端口。
 - 前端 `test.js` 用 `location.origin + "/test-ui/"` 加载 iframe。
 - **验证**：Network 里 `v1/models`、`v1/chat/completions` 均 200 且流式返回；每轮显示 prefill / decode 速度；模型未运行时 `/v1/*` 返回 503。

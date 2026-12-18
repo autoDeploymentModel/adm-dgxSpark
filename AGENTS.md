@@ -78,12 +78,12 @@ scripts/docker/     ComfyUI / TensorFold 镜像构建脚本与随仓库静态资
 - **启动防重**：`AppState.start_in_progress` + `StartGuard`；镜像与权重下载互斥（`pulling_images`）。
 - **测试页 timings**：代理注入 `stream_options.include_usage`，在 `[DONE]` 前合成 llama.cpp 格式 `timings`（有单测）。
 - **DGX 直连部署**：`dgx_deploy_run` 7 步幂等 + 回滚；**绝不 `netplan apply`**；提权走 stdin 送密码，密码不进 argv；事件 detail 统一 `redact()`。双轨 RoCEv2 扩展详见 `doc/deepseek-v41-flash-1214-dual-node-deploy-plan.md` §4.7/§5.7（`multi_node_args.dual_rail` 默认 `true`、`rail2_ip_a=192.168.178.11`、`rail2_ip_b=192.168.178.12`；`dual_rail=false` 时仅配主轨，旧行为不变）。
-- **TensorFold 双机（DeepSeek-V4.1-Flash-1214）**：镜像必须先在 head 本地构建（`scripts/docker/dsv41-tensorfold/build-image.sh`，默认 `tensorfold-dsv41:dsv41-mul1-tp2-<hash12>`，不依赖 registry），`start` 只预检不拉取；全部参数只从清单 `vllm_env` 解析（不新增页面调参）；运行仅 Linux `dgx-spark-128G` 且需 2 台节点；第二轨不可达自动 WARN 降级单轨；Engram 源文件优先 ModelScope 国内镜像直连下载（失败回退 hf-mirror/hfd）；`tensorfold_busy` 与下载/启动互斥；日志走 `model_log`（tag `TENSORFOLD` 归 `docker` 源 / `model.runtime`）。详细契约见部署规格文档。
+- **TensorFold 双机（DeepSeek-V4.1-Flash-1214）**：镜像必须先在 head 本地构建（`scripts/docker/dsv41-tensorfold/build-image.sh`，默认 `tensorfold-dsv41:dsv41-mul1-tp2-<hash12>`，不依赖 registry），`start` 只预检不拉取；参数从清单 `vllm_env` 解析（设置页「模型启动参数」的 `launch_params.port` / `launch_params.ctx_size` 覆盖清单 `PORT` / `CONTEXT`，不新增页面调参）；运行仅 Linux `dgx-spark-128G` 且需 2 台节点；第二轨不可达自动 WARN 降级单轨；Engram 源文件优先 ModelScope 国内镜像直连下载（失败回退 hf-mirror/hfd）；`tensorfold_busy` 与下载/启动互斥；日志走 `model_log`（tag `TENSORFOLD` 归 `docker` 源 / `model.runtime`）。详细契约见部署规格文档。
 - **Docker 权限**：本机与远端统一 `docker_perm` 探测（按 socket 实际属组），pkexec 仅在存在图形会话时尝试，否则返回可复制的终端命令。
 
 ## 模型清单
 
-远程 `https://adm.tuduoduo.top/b/model.json`（本地示例 `doc/model.json`）。关键字段：`model_download_files`（仓库条目 `org/name[/路径或通配]` 或完整 URL）、`engine`、`engine_image`、`vllm_image`、`vllm_flags`、`vllm_env`、`vllm_extra_mounts`、`engine_command`、`engine_ready_patterns`、`engine_ready_probe`、`engine_ready_path`、`support_video`、`hidden_in_list`。`engine=tensorfold` 时只使用 `vllm_env`（参数白名单见规格 §4.2）与 `engine_image`，忽略 `vllm_flags` / `vllm_extra_mounts`。
+远程 `https://adm.tuduoduo.top/b/model.json`（本地示例 `doc/model.json`）。关键字段：`model_download_files`（仓库条目 `org/name[/路径或通配]` 或完整 URL）、`engine`、`engine_image`、`vllm_image`、`vllm_flags`、`vllm_env`、`vllm_extra_mounts`、`engine_command`、`engine_ready_patterns`、`engine_ready_probe`、`engine_ready_path`、`support_video`、`hidden_in_list`。`engine=tensorfold` 时只使用 `vllm_env`（参数白名单见规格 §4.2，其中 `PORT` / `CONTEXT` 可被设置页 `launch_params` 覆盖）与 `engine_image`，忽略 `vllm_flags` / `vllm_extra_mounts`。
 
 ## 构建与发布
 

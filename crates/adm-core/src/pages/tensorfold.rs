@@ -1,7 +1,8 @@
 //! DeepSeek-V4.1-Flash-1214 双机 TensorFold（EXL3 mul1 · TP=2 · 2× DGX Spark）
 //!
 //! 实施规格：`doc/deepseek-v41-flash-1214-dual-node-deploy-plan.md`。
-//! - 参数只来自模型清单 `vllm_env`（缺省 = 上游默认）；
+//! - 参数来自模型清单 `vllm_env`（缺省 = 上游默认）；设置页「模型启动参数」的
+//!   `launch_params.port` / `launch_params.ctx_size` 覆盖端口与上下文长度；
 //! - 一次性准备流水线 `tensorfold_prepare`（幂等 0..=5）；
 //! - 启停两 rank 容器 + 视觉 sidecar，日志统一写入 JSONL；
 //! - 双轨 RoCEv2 链路探测（第二轨不可达自动降级单轨并 WARN）。
@@ -16,7 +17,7 @@ use sha2::{Digest, Sha256};
 use crate::bail;
 use crate::common::error::AppError;
 use crate::common::ssh::{quote_remote_path, sh_quote, ssh_command_tokio, ssh_run};
-use crate::common::types::{MultiNodeArgs, NodeInfo, RemoteModel};
+use crate::common::types::{LaunchParams, MultiNodeArgs, NodeInfo, RemoteModel};
 use crate::common::utils::logger;
 use crate::ctx::Ctx;
 
@@ -288,6 +289,23 @@ impl Default for TensorfoldParams {
 }
 
 impl TensorfoldParams {
+    /// 应用设置页「模型启动参数」：端口与上下文长度以设置页为准（覆盖清单 `PORT` / `CONTEXT`）。
+    /// - `port`：`Some(p)` 且 `p > 0` 生效，缺省/非法回落 vLLM 同款默认 8000；
+    /// - `ctx_size`：`Some(c)` 且 `c > 0` 生效（上限 1048576，超限报错）；`0`/`None` 保留清单 `CONTEXT`。
+    pub fn apply_launch_params(&mut self, launch: &LaunchParams) -> Result<(), AppError> {
+        self.port = launch.port.filter(|p| *p > 0).unwrap_or(8000);
+        if let Some(ctx) = launch.ctx_size.filter(|c| *c > 0) {
+            if ctx > 1_048_576 {
+                bail!(
+                    "设置页「最大上下文长度」({}) 超过上限 1048576",
+                    ctx
+                );
+            }
+            self.context = ctx as u64;
+        }
+        Ok(())
+    }
+
     pub fn served_name(&self, model_id: &str) -> String {
         let s = self.served_name.trim();
         if s.is_empty() {
@@ -2383,8 +2401,9 @@ pub async fn tensorfold_setup_status(
         .iter()
         .find(|m| m.model_id == model_id)
         .ok_or_else(|| AppError::msg(format!("模型清单中找不到条目: {}", model_id)))?;
-    let params = parse_params(&model.vllm_env)?;
+    let mut params = parse_params(&model.vllm_env)?;
     let settings = crate::pages::settings::load_settings(ctx.clone()).await?;
+    params.apply_launch_params(&settings.launch_params)?;
     let mn = settings.multi_node_args;
     let key_owned = non_empty_key(&mn);
     let key = key_owned.as_deref();
@@ -3857,8 +3876,9 @@ pub async fn tensorfold_prepare(ctx: Arc<Ctx>, model_id: String) -> Result<(), A
         .find(|m| m.model_id == model_id)
         .cloned()
         .ok_or_else(|| AppError::msg(format!("模型清单中找不到条目: {}", model_id)))?;
-    let params = parse_params(&model.vllm_env)?;
+    let mut params = parse_params(&model.vllm_env)?;
     let settings = crate::pages::settings::load_settings(ctx.clone()).await?;
+    params.apply_launch_params(&settings.launch_params)?;
     let mn = settings.multi_node_args;
     {
         let running = ctx
@@ -4764,13 +4784,14 @@ pub(crate) async fn start_tensorfold_dual_node(
     app: &Arc<Ctx>,
     state: &Arc<Ctx>,
     model_id: &str,
+    params: LaunchParams,
     vllm_env: Option<&[String]>,
     engine_image: Option<&str>,
 ) -> Result<(), AppError> {
     if !cfg!(target_os = "linux") {
         bail!("仅支持 Linux DGX Spark");
     }
-    match start_tensorfold_inner(app, state, model_id, vllm_env, engine_image).await {
+    match start_tensorfold_inner(app, state, model_id, &params, vllm_env, engine_image).await {
         Ok(()) => Ok(()),
         Err(e) => {
             rollback_tensorfold_start(app, model_id).await;
@@ -4784,6 +4805,7 @@ async fn start_tensorfold_inner(
     app: &Arc<Ctx>,
     state: &Arc<Ctx>,
     model_id: &str,
+    launch: &LaunchParams,
     vllm_env: Option<&[String]>,
     engine_image: Option<&str>,
 ) -> Result<(), AppError> {
@@ -4798,7 +4820,8 @@ async fn start_tensorfold_inner(
             bail!("双机准备进行中，请稍候");
         }
     }
-    let params = parse_params(vllm_env.unwrap_or(&[]))?;
+    let mut params = parse_params(vllm_env.unwrap_or(&[]))?;
+    params.apply_launch_params(launch)?;
     let image = engine_image
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -4814,7 +4837,7 @@ async fn start_tensorfold_inner(
     }
     if params.port == mn.dist_init_port {
         bail!(
-            "模型服务端口 PORT({}) 与多机 master 端口 dist_init_port({}) 冲突，请修改清单或设置页 master 端口",
+            "模型服务端口 ({}) 与多机 master 端口 dist_init_port({}) 冲突，请修改设置页端口或 master 端口",
             params.port,
             mn.dist_init_port
         );
@@ -4991,7 +5014,7 @@ async fn start_tensorfold_inner(
     emit_prepare_run(app, model_id, 6, "检查端口占用", None, None);
     if std::net::TcpListener::bind(("0.0.0.0", params.port)).is_err() {
         bail!(
-            "端口 {} 已被占用，请先释放该端口或在清单调整 PORT",
+            "端口 {} 已被占用，请先释放该端口或在设置页更换监听端口",
             params.port
         );
     }
@@ -5718,6 +5741,46 @@ mod tests {
         assert_eq!(p.floor_hard_gib, 2.0);
         assert_eq!(p.serve_dip_gib, 2.0);
         assert!(p.passthrough.is_empty());
+    }
+
+    #[test]
+    fn launch_params_override_port_and_context() {
+        let mut p =
+            parse_params(&["CONTEXT=1048576".to_string(), "PORT=8888".to_string()]).unwrap();
+        let launch = LaunchParams {
+            ctx_size: Some(131072),
+            port: Some(9123),
+            host: None,
+        };
+        p.apply_launch_params(&launch).unwrap();
+        assert_eq!(p.port, 9123);
+        assert_eq!(p.context, 131072);
+
+        // 缺省 / 0：端口回落设置页默认 8000，上下文保留清单值
+        let mut q =
+            parse_params(&["CONTEXT=65536".to_string(), "PORT=9001".to_string()]).unwrap();
+        q.apply_launch_params(&LaunchParams::default()).unwrap();
+        assert_eq!(q.port, 8000);
+        assert_eq!(q.context, 65536);
+        let mut q2 = parse_params(&[]).unwrap();
+        q2.apply_launch_params(&LaunchParams {
+            ctx_size: Some(0),
+            port: Some(0),
+            host: None,
+        })
+        .unwrap();
+        assert_eq!(q2.port, 8000);
+        assert_eq!(q2.context, 1048576);
+
+        // 超过上限报错
+        let mut r = parse_params(&[]).unwrap();
+        assert!(r
+            .apply_launch_params(&LaunchParams {
+                ctx_size: Some(2_000_000),
+                port: None,
+                host: None,
+            })
+            .is_err());
     }
 
     #[test]
