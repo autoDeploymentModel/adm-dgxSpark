@@ -32,6 +32,9 @@ const ENGRAM_SHARDS: [(&str, u64); 2] = [
     ("model-00047-of-00048.safetensors", 101535150936),
     ("model-00048-of-00048.safetensors", 101537926640),
 ];
+/// 单个 rank 的 Engram 打包产物预期字节数（两个源分片总量的一半，约 94.6 GiB）；
+/// 仅用于打包进度/预计剩余估算，最终完整性仍以 `engram_packed_dir_ok` 为准。
+const ENGRAM_PACK_BYTES: u64 = 101536538788;
 /// Engram 源分片下载尝试次数（含首次）：下载链路偶发截断/中断，
 /// 校验不符时清理损坏分片后自动重下一次。
 const ENGRAM_FETCH_MAX_ATTEMPTS: u32 = 2;
@@ -42,6 +45,8 @@ const VISION_PORT: u16 = 18950;
 const WAIT_TIMEOUT: Duration = Duration::from_secs(2400);
 const VISION_WAIT: Duration = Duration::from_secs(300);
 const MIN_AVAIL_WAIT_S: u64 = 120;
+/// 连续探测失败上限（SSH / docker）：超过即按探测失败处理，避免吞错空等超时
+const PROBE_FAIL_LIMIT: u32 = 3;
 const IMAGE_IDENT_FMT: &str =
     "{{.RootFS.Layers}}{{.Config.Env}}{{.Config.Entrypoint}}{{.Config.Cmd}}{{.Config.WorkingDir}}";
 
@@ -615,8 +620,9 @@ pub struct FingerprintInput {
 
 pub fn prepared_fingerprint(inp: &FingerprintInput) -> String {
     let raw = format!(
-        "engine={}\nimage={}\nmodel={}@{}\nwmodel={}\nengram={}@{}\nassets={}\ncontext={}\npool={}\nkv_split={}\nparallel={}\ndrafts={}\nworker={}\n",
+        "engine={}\nbundle={}\nimage={}\nmodel={}@{}\nwmodel={}\nengram={}@{}\nassets={}\ncontext={}\npool={}\nkv_split={}\nparallel={}\ndrafts={}\nworker={}\n",
         ENGINE_LABEL_FIXED,
+        ref_bundle_manifest_hash(),
         inp.image_ident,
         inp.model_dir,
         inp.model_fingerprint,
@@ -1057,6 +1063,58 @@ fn emit_prepare(
         v["percent"] = serde_json::json!(p);
     }
     let _ = ctx.emit("tensorfold-prepare", v);
+}
+
+/// `tensorfold-prepare` 的 `run` 阶段细化上报：`detail` 为当前正在执行的具体动作；
+/// `percent` / `eta_secs` 可选（能估算时给出，前端据此显示进度与预计剩余时间）。
+/// `step` 0..=5 为准备步骤，6 为启动阶段（`start_model` 期间的上报）。
+fn emit_prepare_run(
+    ctx: &Arc<Ctx>,
+    model_id: &str,
+    step: u8,
+    detail: &str,
+    percent: Option<u8>,
+    eta_secs: Option<u64>,
+) {
+    let mut v = serde_json::json!({
+        "model_id": model_id,
+        "step": step,
+        "phase": "run",
+        "detail": detail,
+    });
+    if let Some(p) = percent {
+        v["percent"] = serde_json::json!(p);
+    }
+    if let Some(e) = eta_secs {
+        v["eta_secs"] = serde_json::json!(e);
+    }
+    let _ = ctx.emit("tensorfold-prepare", v);
+}
+
+/// 已用时间 + 当前百分比 → 预计剩余秒数（百分比为 0 或不推进时返回 None）。
+fn eta_from_percent(started: std::time::Instant, percent: u8) -> Option<u64> {
+    if percent == 0 || percent >= 100 {
+        return None;
+    }
+    let elapsed = started.elapsed().as_secs_f64();
+    if elapsed < 1.0 {
+        return None;
+    }
+    let eta = elapsed * (100.0 - percent as f64) / percent as f64;
+    Some(eta.round().max(1.0) as u64)
+}
+
+/// 目录顶层文件总字节数（Engram 打包输出为顶层两个 .bin 文件，轮询它估算进度）。
+fn dir_top_files_size(dir: &Path) -> u64 {
+    std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .filter_map(|e| e.metadata().ok())
+                .filter(|m| m.is_file())
+                .map(|m| m.len())
+                .sum()
+        })
+        .unwrap_or(0)
 }
 
 fn tf_log(ctx: &Arc<Ctx>, model_id: &str, level: &str, line: &str) {
@@ -1982,7 +2040,11 @@ fn engram_packed_dir_ok(dir: &Path, rank: u32) -> bool {
 }
 
 fn assets_local_ok(dir: &Path, context: u64) -> bool {
-    file_non_empty(&dir.join("engram-token-map.bin"))
+    let stamp_ok = std::fs::read_to_string(dir.join("ref-bundle.stamp"))
+        .map(|s| s.trim() == ref_bundle_manifest_hash())
+        .unwrap_or(false);
+    stamp_ok
+        && file_non_empty(&dir.join("engram-token-map.bin"))
         && std::fs::metadata(dir.join("rope.bin"))
             .map(|m| m.len() == rope_expected_bytes(context))
             .unwrap_or(false)
@@ -2216,22 +2278,22 @@ async fn assets_remote_match(
     remote_dir: &str,
     local_dir: &Path,
 ) -> bool {
-    let rels = ["engram-token-map.bin", "rope.bin", "sigs.json", "aot/aot.json"];
-    let mut local_sizes = Vec::new();
-    for rel in rels {
-        match std::fs::metadata(local_dir.join(rel)) {
-            Ok(m) if m.is_file() && m.len() > 0 => local_sizes.push(m.len()),
-            _ => return false,
+    // 必需产物在本地非空（避免空目录/半成品也被判匹配）
+    for rel in ["engram-token-map.bin", "rope.bin", "sigs.json", "aot/aot.json"] {
+        if !file_non_empty(&local_dir.join(rel)) {
+            return false;
         }
     }
-    let mut parts = Vec::new();
-    for rel in rels {
-        parts.push(format!(
-            "stat -Lc %s {} 2>/dev/null || echo 0",
-            sh_quote(&format!("{}/{}", remote_dir, rel))
-        ));
+    let (lf, lb) = dir_stats(local_dir);
+    if lf == 0 {
+        return false;
     }
-    let script = format!("echo {}", parts.join("; echo "));
+    // 远端统计整个目录（文件数 + 总字节），配合 rsync --delete 确认无缺漏
+    let dq = sh_quote(remote_dir);
+    let script = format!(
+        "d={dq}; find \"$d\" -type f -printf '%s\\n' 2>/dev/null | awk '{{s+=$1}} END {{printf \"%d %.0f\\n\", NR, s}}'",
+        dq = dq
+    );
     match ssh_run(
         &node.ip,
         &node.ssh_user,
@@ -2243,11 +2305,11 @@ async fn assets_remote_match(
     .await
     {
         Ok((true, out, _)) => {
-            let remote_sizes: Vec<u64> = out
-                .lines()
-                .filter_map(|l| l.trim().parse::<u64>().ok())
-                .collect();
-            remote_sizes == local_sizes
+            let line = out.lines().last().unwrap_or("").trim();
+            let mut it = line.split_whitespace();
+            let rf = it.next().and_then(|s| s.parse::<u64>().ok());
+            let rb = it.next().and_then(|s| s.parse::<u64>().ok());
+            matches!((rf, rb), (Some(rf), Some(rb)) if rf == lf && rb == lb)
         }
         _ => false,
     }
@@ -2500,13 +2562,71 @@ fn svec(items: &[&str]) -> Vec<String> {
 async fn run_docker_step(
     ctx: &Arc<Ctx>,
     model_id: &str,
+    step: u8,
     label: &str,
     args: Vec<String>,
     timeout: Duration,
+    growth: Option<(&Path, u64)>,
 ) -> Result<(), AppError> {
     let mut c = crate::common::utils::platform::docker_cmd_tokio();
     c.args(&args);
-    match run_cmd_timeout(&mut c, timeout).await {
+    emit_prepare_run(ctx, model_id, step, label, growth.map(|_| 0u8), None);
+    // 长耗时无输出步骤（Engram 打包 / 资产生成 / AOT 编译）：每 2s 上报一次心跳，
+    // 打包额外轮询输出目录体积估算百分比与预计剩余（target=预期产物字节）。
+    let hb_ctx = ctx.clone();
+    let hb_mid = model_id.to_string();
+    let hb_label = label.to_string();
+    let hb_growth = growth.map(|(p, target)| (p.to_path_buf(), target));
+    let hb = tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(2));
+        ticker.tick().await;
+        let mut last_bytes = hb_growth
+            .as_ref()
+            .map(|(d, _)| dir_top_files_size(d))
+            .unwrap_or(0);
+        let mut last_at = std::time::Instant::now();
+        let mut speed = 0f64;
+        loop {
+            ticker.tick().await;
+            if let Some((dir, target)) = hb_growth.as_ref() {
+                let done = dir_top_files_size(dir);
+                let now = std::time::Instant::now();
+                let dt = now.duration_since(last_at).as_secs_f64();
+                if dt > 0.1 {
+                    let inst = done.saturating_sub(last_bytes) as f64 / dt;
+                    speed = if speed <= 0.0 {
+                        inst
+                    } else {
+                        speed * 0.6 + inst * 0.4
+                    };
+                    last_bytes = done;
+                    last_at = now;
+                }
+                let pct = if *target > 0 {
+                    ((done as f64 * 100.0 / *target as f64).min(99.0)) as u8
+                } else {
+                    0
+                };
+                let eta = if speed > 1024.0 && *target > done {
+                    Some(((*target - done) as f64 / speed).round().max(1.0) as u64)
+                } else {
+                    None
+                };
+                let detail = format!(
+                    "{}（已写入 {:.1} / {:.1} GiB）",
+                    hb_label,
+                    done as f64 / 1_073_741_824.0,
+                    *target as f64 / 1_073_741_824.0
+                );
+                emit_prepare_run(&hb_ctx, &hb_mid, step, &detail, Some(pct), eta);
+            } else {
+                emit_prepare_run(&hb_ctx, &hb_mid, step, &hb_label, None, None);
+            }
+        }
+    });
+    let res = run_cmd_timeout(&mut c, timeout).await;
+    hb.abort();
+    match res {
         Ok((true, out, _)) => {
             let brief = if out.trim().is_empty() {
                 String::new()
@@ -2533,6 +2653,7 @@ async fn run_docker_step(
 /// 流式 `docker save <image> | ssh docker load`，进度经 image-push-progress 上报。
 async fn push_image_to_worker(
     ctx: &Arc<Ctx>,
+    model_id: &str,
     node: &NodeInfo,
     key: Option<&str>,
     dk: &str,
@@ -2543,6 +2664,14 @@ async fn push_image_to_worker(
         Ok((true, out, _)) => out.trim().parse::<u64>().unwrap_or(0),
         _ => 0,
     };
+    emit_prepare_run(
+        ctx,
+        model_id,
+        1,
+        &format!("同步镜像到 worker {}", node.ip),
+        Some(0),
+        None,
+    );
     emit_image_push(ctx, &node.ip, "save", 3, &format!("同步镜像 {} ...", image));
     let mut save_cmd = crate::common::utils::platform::docker_cmd_tokio();
     save_cmd
@@ -2597,8 +2726,8 @@ async fn push_image_to_worker(
         .ok_or_else(|| AppError::msg("docker save stdout 不可用".to_string()))?;
     let mut buf = [0u8; 65536];
     let mut transferred: u64 = 0;
+    let push_started = std::time::Instant::now();
     let mut last_emit = std::time::Instant::now();
-    let mut last_pct: u8 = 0;
     let mut transfer_err: Option<AppError> = None;
     loop {
         match so.read(&mut buf).await {
@@ -2617,24 +2746,32 @@ async fn push_image_to_worker(
                     } else {
                         0
                     };
-                    if pct != last_pct || pct == 0 {
-                        last_pct = pct;
-                        emit_image_push(
-                            ctx,
-                            &node.ip,
-                            "transfer",
-                            pct,
-                            &format!("已传输 {:.1} MB", transferred as f64 / 1048576.0),
-                        );
+                    let detail = format!("已传输 {:.1} MB", transferred as f64 / 1048576.0);
+                    emit_image_push(ctx, &node.ip, "transfer", pct, &detail);
+                    let elapsed = push_started.elapsed().as_secs_f64();
+                    let speed = if elapsed > 0.5 && transferred > 0 {
+                        transferred as f64 / elapsed
                     } else {
-                        emit_image_push(
-                            ctx,
-                            &node.ip,
-                            "transfer",
-                            pct,
-                            &format!("已传输 {:.1} MB", transferred as f64 / 1048576.0),
-                        );
-                    }
+                        0.0
+                    };
+                    let eta = if size > transferred && speed > 1024.0 {
+                        Some(((size - transferred) as f64 / speed).round().max(1.0) as u64)
+                    } else {
+                        None
+                    };
+                    emit_prepare_run(
+                        ctx,
+                        model_id,
+                        1,
+                        &format!(
+                            "同步镜像到 worker {}（{:.1} / {:.1} GB）",
+                            node.ip,
+                            transferred as f64 / 1_000_000_000.0,
+                            size as f64 / 1_000_000_000.0
+                        ),
+                        Some(pct),
+                        eta,
+                    );
                 }
             }
             Err(e) => {
@@ -2696,6 +2833,8 @@ pub fn parse_rsync_percent(line: &str) -> Option<u8> {
 
 async fn rsync_dir_with_progress(
     ctx: &Arc<Ctx>,
+    model_id: &str,
+    step: u8,
     node: &NodeInfo,
     key: Option<&str>,
     local_dir: &Path,
@@ -2740,7 +2879,14 @@ async fn rsync_dir_with_progress(
             s
         })
     });
+    let started = std::time::Instant::now();
     emit_sync_progress(ctx, &node.ip, "save", 0, &format!("同步 {} ...", label));
+    let activity = match step {
+        2 => format!("同步主权重到 worker {}", node.ip),
+        3 => format!("同步 Engram rank 1 到 worker {}", node.ip),
+        _ => format!("同步{}到 worker {}", label, node.ip),
+    };
+    emit_prepare_run(ctx, model_id, step, &activity, Some(0), None);
     let mut last_percent: i32 = -1;
     let mut last_emit = std::time::Instant::now();
     let mut pending: Vec<u8> = Vec::new();
@@ -2775,6 +2921,14 @@ async fn rsync_dir_with_progress(
                             pct,
                             &format!("{} · {}%", label, pct),
                         );
+                        emit_prepare_run(
+                            ctx,
+                            model_id,
+                            step,
+                            &activity,
+                            Some(pct),
+                            eta_from_percent(started, pct),
+                        );
                     }
                 }
             }
@@ -2797,6 +2951,7 @@ async fn rsync_dir_with_progress(
         )));
     }
     emit_sync_progress(ctx, &node.ip, "done", 100, &format!("{} 同步完成", label));
+    emit_prepare_run(ctx, model_id, step, &format!("{}同步完成", label), Some(100), None);
     Ok(())
 }
 
@@ -2862,6 +3017,14 @@ async fn prepare_step0_preflight(
     layout: &TensorfoldLayout,
 ) -> Result<Option<LinkStatus>, AppError> {
     let node = worker_node(mn)?.clone();
+    emit_prepare_run(
+        ctx,
+        model_id,
+        0,
+        &format!("检查 worker {} 的 SSH 连接", node.ip),
+        None,
+        None,
+    );
     let (ok, out, err) = ssh_run(
         &node.ip,
         &node.ssh_user,
@@ -2883,6 +3046,7 @@ async fn prepare_step0_preflight(
     if !dok {
         bail!("本机 Docker daemon 不可用: {}", derr);
     }
+    emit_prepare_run(ctx, model_id, 0, "检查本机与 worker 的 Docker / GPU", None, None);
     let dk = remote_sudo_docker_prefix(&node, key, Duration::from_secs(10)).await;
     let (wok, wout, werr) = ssh_run(
         &node.ip,
@@ -2924,6 +3088,7 @@ async fn prepare_step0_preflight(
         );
     }
     let head_free = disk_free_gib(&layout.data_dir);
+    emit_prepare_run(ctx, model_id, 0, "检查磁盘可用空间", None, None);
     tf_log(
         ctx,
         model_id,
@@ -2957,6 +3122,7 @@ async fn prepare_step0_preflight(
         }
         Err(e) => tf_log(ctx, model_id, "WARN", &format!("worker 磁盘检查失败：{}", e)),
     }
+    emit_prepare_run(ctx, model_id, 0, "探测 RoCE 双轨链路", None, None);
     match detect_link(ctx, model_id, mn, key, &params.fabric_peer, mn.dual_rail, true).await {
         Ok(l) => {
             tf_log(
@@ -3009,6 +3175,14 @@ async fn prepare_step1_image(
     }
     let node = worker_node(mn)?.clone();
     let dk = remote_sudo_docker_prefix(&node, key, Duration::from_secs(15)).await;
+    emit_prepare_run(
+        ctx,
+        model_id,
+        1,
+        &format!("检查 worker {} 上的镜像版本", node.ip),
+        None,
+        None,
+    );
     let worker_ident = image_ident_worker(&node, key, &dk, image).await;
     if worker_ident == local_ident {
         return Ok(());
@@ -3019,7 +3193,7 @@ async fn prepare_step1_image(
         "INFO",
         &format!("同步镜像 {} 到 worker {}（docker save | ssh docker load）", image, node.ip),
     );
-    push_image_to_worker(ctx, &node, key, &dk, image).await?;
+    push_image_to_worker(ctx, model_id, &node, key, &dk, image).await?;
     let after = image_ident_worker(&node, key, &dk, image).await;
     if after != local_ident {
         bail!(
@@ -3040,6 +3214,7 @@ async fn prepare_step2_weights(
     key: Option<&str>,
     layout: &TensorfoldLayout,
 ) -> Result<(), AppError> {
+    emit_prepare_run(ctx, model_id, 2, "校验本地主权重文件与量化配置", None, None);
     let missing = weight_missing(&layout.model_dir);
     if !missing.is_empty() {
         bail!(
@@ -3058,6 +3233,14 @@ async fn prepare_step2_weights(
     })?;
     let node = worker_node(mn)?.clone();
     let remote_dir = r_model_dir(&node, model_id);
+    emit_prepare_run(
+        ctx,
+        model_id,
+        2,
+        &format!("检查 worker {} 上的主权重", node.ip),
+        None,
+        None,
+    );
     if worker_weights_ready(&node, key, &remote_dir, &layout.model_dir).await {
         return Ok(());
     }
@@ -3067,7 +3250,7 @@ async fn prepare_step2_weights(
         "INFO",
         &format!("同步主权重到 worker {}:{}（rsync -a --delete）", node.ip, remote_dir),
     );
-    rsync_dir_with_progress(ctx, &node, key, &layout.model_dir, &remote_dir, "主权重").await?;
+    rsync_dir_with_progress(ctx, model_id, 2, &node, key, &layout.model_dir, &remote_dir, "主权重").await?;
     if !worker_weights_ready(&node, key, &remote_dir, &layout.model_dir).await {
         bail!(
             "worker 主权重同步后校验失败（缺少 .done 或文件数/大小不一致）：{}",
@@ -3089,11 +3272,13 @@ async fn prepare_step3_engram(
     let node = worker_node(mn)?.clone();
     let uid_gid = local_uid_gid().await?;
     std::fs::create_dir_all(&layout.engram_src_dir)?;
+    emit_prepare_run(ctx, model_id, 3, "检查 Engram 源文件缓存", None, None);
     let src_check = check_and_heal_engram_src(&layout.engram_src_dir);
     for note in &src_check.notes {
         tf_log(ctx, model_id, "WARN", note);
     }
     if !src_check.ready {
+        emit_prepare_run(ctx, model_id, 3, "下载 Engram 源文件（约 203 GB）", Some(0), None);
         let includes = vec![
             "config.json".to_string(),
             "model.safetensors.index.json".to_string(),
@@ -3154,6 +3339,14 @@ async fn prepare_step3_engram(
                         layout.engram_src_dir.join(format!("{}.part", name)),
                     );
                 }
+                emit_prepare_run(
+                    ctx,
+                    model_id,
+                    3,
+                    "ModelScope 不可用，回退 hf-mirror 下载 Engram",
+                    None,
+                    None,
+                );
                 crate::pages::model_list::hfd_fetch_repo_to(
                     ctx,
                     model_id,
@@ -3242,9 +3435,11 @@ async fn prepare_step3_engram(
         run_docker_step(
             ctx,
             model_id,
-            "rank 0 Engram 打包",
+            3,
+            "打包 rank 0 Engram",
             args,
             Duration::from_secs(6 * 3600),
+            Some((&layout.engram_r0_dir, ENGRAM_PACK_BYTES)),
         )
         .await?;
         if !engram_packed_dir_ok(&layout.engram_r0_dir, 0) {
@@ -3295,9 +3490,11 @@ async fn prepare_step3_engram(
         run_docker_step(
             ctx,
             model_id,
-            "rank 1 Engram 打包",
+            3,
+            "打包 rank 1 Engram",
             args,
             Duration::from_secs(6 * 3600),
+            Some((stage, ENGRAM_PACK_BYTES)),
         )
         .await?;
         if !engram_packed_dir_ok(stage, 1) {
@@ -3306,7 +3503,7 @@ async fn prepare_step3_engram(
                 stage.display()
             );
         }
-        rsync_dir_with_progress(ctx, &node, key, stage, &r1_remote, "Engram rank1").await?;
+        rsync_dir_with_progress(ctx, model_id, 3, &node, key, stage, &r1_remote, "Engram rank1").await?;
         if !remote_engram_packed_ok(&node, key, &r1_remote, 1).await {
             bail!("worker Engram rank1 同步后校验失败：{}", r1_remote);
         }
@@ -3464,6 +3661,7 @@ async fn prepare_step4_assets(
     std::fs::create_dir_all(layout.assets_dir.join("aot"))?;
     // 参考树/工具版本戳：升级内嵌 bundle 后清掉由旧参考树派生的资产（sigs.json / rope.bin / AOT），
     // 避免复用旧 sigs.json（例如缺 dsv41_triton 自研 kernel 导致 aot-needs 报 NoKernel）。
+    emit_prepare_run(ctx, model_id, 4, "落地内嵌参考树并校验（不访问网络）", None, None);
     let bundle_stamp = ref_bundle_manifest_hash();
     let stamp_ok = std::fs::read_to_string(layout.assets_dir.join("ref-bundle.stamp"))
         .map(|s| s.trim() == bundle_stamp)
@@ -3494,7 +3692,7 @@ async fn prepare_step4_assets(
             "tf-dsv41-token-map", "--tokenizer", "/model/tokenizer.json",
             "--config", "/model/config.json", "--output", "/assets/engram-token-map.bin",
         ]);
-        run_docker_step(ctx, model_id, "生成 engram-token-map.bin", args, Duration::from_secs(1800)).await?;
+        run_docker_step(ctx, model_id, 4, "生成 engram-token-map.bin", args, Duration::from_secs(1800), None).await?;
         if !file_non_empty(&tm_path) {
             bail!("engram-token-map.bin 生成失败（文件为空）");
         }
@@ -3517,7 +3715,7 @@ async fn prepare_step4_assets(
             "--config", "/model/config.json", "--rows", &rope_rows.to_string(),
             "--out", "/assets/rope.bin",
         ]);
-        run_docker_step(ctx, model_id, "生成 rope.bin", args, Duration::from_secs(1800)).await?;
+        run_docker_step(ctx, model_id, 4, "生成 rope.bin", args, Duration::from_secs(1800), None).await?;
         let got = std::fs::metadata(&rope_path).map(|m| m.len()).unwrap_or(0);
         if got != want_rope {
             bail!(
@@ -3539,7 +3737,7 @@ async fn prepare_step4_assets(
             image, "python3", "/tools/triton_fill.py", "sigs", "--py", "/ref/src",
             "--out", "/assets/sigs.json",
         ]);
-        run_docker_step(ctx, model_id, "生成 sigs.json", args, Duration::from_secs(1800)).await?;
+        run_docker_step(ctx, model_id, 4, "生成 sigs.json", args, Duration::from_secs(1800), None).await?;
         if !file_non_empty(&sigs_path) {
             bail!("sigs.json 生成失败（文件为空）");
         }
@@ -3588,9 +3786,11 @@ async fn prepare_step4_assets(
             run_docker_step(
                 ctx,
                 model_id,
+                4,
                 &format!("枚举 rank {} AOT needs", r),
                 args,
                 Duration::from_secs(1800),
+                None,
             )
             .await?;
             if !file_non_empty(&needs_local) {
@@ -3610,9 +3810,11 @@ async fn prepare_step4_assets(
             run_docker_step(
                 ctx,
                 model_id,
+                4,
                 &format!("编译 rank {} sm_121 Triton AOT cubins", r),
                 args,
                 Duration::from_secs(6 * 3600),
+                None,
             )
             .await?;
         }
@@ -3635,7 +3837,7 @@ async fn prepare_step4_assets(
             "INFO",
             &format!("同步运行时资产到 worker {}:{}", node.ip, remote_assets),
         );
-        rsync_dir_with_progress(ctx, &node, key, &layout.assets_dir, &remote_assets, "运行时资产").await?;
+        rsync_dir_with_progress(ctx, model_id, 4, &node, key, &layout.assets_dir, &remote_assets, "运行时资产").await?;
         if !assets_remote_match(&node, key, &remote_assets, &layout.assets_dir).await {
             bail!("worker 运行时资产同步后校验不一致：{}", remote_assets);
         }
@@ -3667,8 +3869,25 @@ pub async fn tensorfold_prepare(ctx: Arc<Ctx>, model_id: String) -> Result<(), A
         if running {
             bail!("请先停止当前模型再准备");
         }
+        if *ctx.st().start_in_progress.lock().map_err(|e| e.to_string())? {
+            bail!("模型正在启动中，请稍候再准备");
+        }
     }
     let _busy = TensorfoldBusyGuard::acquire(&ctx, &model_id)?;
+    {
+        let st = ctx.st();
+        if st
+            .running_process
+            .lock()
+            .map_err(|e| e.to_string())?
+            .is_some()
+        {
+            bail!("请先停止当前模型再准备");
+        }
+        if *st.start_in_progress.lock().map_err(|e| e.to_string())? {
+            bail!("模型正在启动中，请稍候再准备");
+        }
+    }
     let data_dir = crate::common::config::data_dir()?;
     let layout = TensorfoldLayout::new(&data_dir, &model_id, params.context);
     let image = resolve_model_image(&model);
@@ -3699,6 +3918,7 @@ pub async fn tensorfold_prepare(ctx: Arc<Ctx>, model_id: String) -> Result<(), A
     emit_prepare(&ctx, &model_id, 0, "done", "", None);
 
     // Step 1 镜像
+    emit_prepare_run(&ctx, &model_id, 1, "检查本机与 worker 镜像版本", None, None);
     let skip1 = {
         let local_ident = image_ident_local(&image).await;
         if local_ident == "missing" {
@@ -3729,6 +3949,7 @@ pub async fn tensorfold_prepare(ctx: Arc<Ctx>, model_id: String) -> Result<(), A
     }
 
     // Step 2 权重
+    emit_prepare_run(&ctx, &model_id, 2, "检查本机与 worker 主权重状态", None, None);
     let node_opt = mn.nodes.get(1).filter(|n| !n.is_self);
     let skip2 = if local_weights_complete(&layout.model_dir) {
         match node_opt {
@@ -3753,6 +3974,7 @@ pub async fn tensorfold_prepare(ctx: Arc<Ctx>, model_id: String) -> Result<(), A
     }
 
     // Step 3 Engram
+    emit_prepare_run(&ctx, &model_id, 3, "检查本机与 worker 的 Engram 状态", None, None);
     let packed_r1 = match node_opt {
         Some(n) => remote_engram_packed_ok(n, key, &r_engram_r1_dir(n), 1).await,
         None => false,
@@ -3773,6 +3995,7 @@ pub async fn tensorfold_prepare(ctx: Arc<Ctx>, model_id: String) -> Result<(), A
     }
 
     // Step 4 资产
+    emit_prepare_run(&ctx, &model_id, 4, "检查运行时资产与 worker 同步状态", None, None);
     let skip4 = assets_local_ok(&layout.assets_dir, params.context)
         && match node_opt {
             Some(n) => {
@@ -3812,6 +4035,7 @@ pub async fn tensorfold_prepare(ctx: Arc<Ctx>, model_id: String) -> Result<(), A
     }
 
     // Step 5 指纹
+    emit_prepare_run(&ctx, &model_id, 5, "计算并写入准备指纹", None, None);
     let fp = compute_current_fingerprint(&layout, &params, &mn, &model_id, &image).await;
     let saved = std::fs::read_to_string(&layout.prepared_state)
         .ok()
@@ -4240,6 +4464,7 @@ fn spawn_liveness_task(
     let vision_c = vision_name.to_string();
     let handle = tokio::spawn(async move {
         let key_ref = key_c.as_deref();
+        let mut rank1_probe_fail: u32 = 0;
         loop {
             tokio::time::sleep(Duration::from_secs(5)).await;
             let still_running = {
@@ -4280,7 +4505,7 @@ fn spawn_liveness_task(
                 dk_c,
                 sh_quote(&rank1_c)
             );
-            if let Ok((true, out, _)) = ssh_run(
+            match ssh_run(
                 &node_c.ip,
                 &node_c.ssh_user,
                 node_c.ssh_port,
@@ -4290,11 +4515,33 @@ fn spawn_liveness_task(
             )
             .await
             {
-                let s = out.trim();
-                if s.contains("Exited") || s.contains("Dead") {
-                    rank1_bad = Some(format!("worker rank1 容器异常退出（{}）", s));
-                } else if s.is_empty() {
-                    rank1_bad = Some("worker rank1 容器已不存在".to_string());
+                Ok((true, out, _)) => {
+                    rank1_probe_fail = 0;
+                    let s = out.trim();
+                    if s.contains("Exited") || s.contains("Dead") {
+                        rank1_bad = Some(format!("worker rank1 容器异常退出（{}）", s));
+                    } else if s.is_empty() {
+                        rank1_bad = Some("worker rank1 容器已不存在".to_string());
+                    }
+                }
+                Ok((false, out, err)) => {
+                    rank1_probe_fail += 1;
+                    if rank1_probe_fail >= PROBE_FAIL_LIMIT {
+                        let detail = if err.trim().is_empty() { out.trim() } else { err.trim() };
+                        rank1_bad = Some(format!(
+                            "worker rank1 状态探测失败（连续 {} 次 SSH 探测失败: {}）",
+                            rank1_probe_fail, detail
+                        ));
+                    }
+                }
+                Err(e) => {
+                    rank1_probe_fail += 1;
+                    if rank1_probe_fail >= PROBE_FAIL_LIMIT {
+                        rank1_bad = Some(format!(
+                            "worker rank1 状态探测失败（连续 {} 次 SSH 探测失败: {}）",
+                            rank1_probe_fail, e
+                        ));
+                    }
                 }
             }
             if rank0_bad.is_none() && rank1_bad.is_none() {
@@ -4441,6 +4688,51 @@ pub(crate) async fn cleanup_tensorfold_sidecars(
     }
 }
 
+fn tensorfold_start_cancelled(app: &Arc<Ctx>, model_id: &str) -> bool {
+    let st = app.st();
+    let current = st
+        .running_model_id
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    if current.as_deref() != Some(model_id) {
+        return true;
+    }
+    st.stop_expected
+        .lock()
+        .ok()
+        .map(|g| matches!(g.as_deref(), Some(k) if k.is_empty() || k == model_id))
+        .unwrap_or(false)
+}
+
+fn ensure_tensorfold_start_active(app: &Arc<Ctx>, model_id: &str) -> Result<(), AppError> {
+    if tensorfold_start_cancelled(app, model_id) {
+        bail!("启动已取消（收到停止请求）");
+    }
+    Ok(())
+}
+
+fn clear_tensorfold_start_state(app: &Arc<Ctx>, model_id: &str) {
+    let st = app.st();
+    let ours = st
+        .running_model_id
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .as_deref()
+        == Some(model_id);
+    if !ours {
+        return;
+    }
+    *st.running_process.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *st.running_model_id.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *st.running_port.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *st.running_container.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *st.running_engine.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    st.set_model_running(false);
+    let _ = st.take_stop_expected(model_id);
+}
+
 async fn rollback_tensorfold_start(app: &Arc<Ctx>, model_id: &str) {
     abort_watchdog(app);
     abort_liveness(app);
@@ -4482,6 +4774,7 @@ pub(crate) async fn start_tensorfold_dual_node(
         Ok(()) => Ok(()),
         Err(e) => {
             rollback_tensorfold_start(app, model_id).await;
+            clear_tensorfold_start_state(app, model_id);
             Err(e)
         }
     }
@@ -4542,6 +4835,7 @@ async fn start_tensorfold_inner(
     }
 
     // 1. 指纹校验
+    emit_prepare_run(app, model_id, 6, "校验准备指纹与双机镜像", None, None);
     let fp = compute_current_fingerprint(&layout, &params, &mn, model_id, &image).await;
     let saved = std::fs::read_to_string(&layout.prepared_state)
         .ok()
@@ -4572,6 +4866,7 @@ async fn start_tensorfold_inner(
             image
         );
     }
+    emit_prepare_run(app, model_id, 6, "同步运行配置与密钥文件", None, None);
     let mut remote_dirs = vec![
         r_state(&node),
         r_engram_r1_dir(&node),
@@ -4651,6 +4946,7 @@ async fn start_tensorfold_inner(
     }
 
     // 4. 链路探测（主轨失败 Err；第二轨不可达仅 WARN 降级单轨）
+    emit_prepare_run(app, model_id, 6, "探测 RoCE 双轨链路", None, None);
     let link = detect_link(
         app,
         model_id,
@@ -4664,7 +4960,35 @@ async fn start_tensorfold_inner(
     .map_err(|e| AppError::msg(format!("{}；请检查 CX7 线 / 光口 IP / FABRIC_PEER", e)))?;
     let served_name = params.served_name(model_id);
 
-    // 5. 端口检查
+    let rank0 = format!("adm-tensorfold-{}-rank-0", model_id);
+    let rank1 = format!("adm-tensorfold-{}-rank-1", model_id);
+    let vision_name = format!("adm-tensorfold-{}-vision", model_id);
+
+    // 5. 清残留容器（先于端口检查：上次崩溃/被杀残留的同名容器可能仍占端口）
+    emit_prepare_run(app, model_id, 6, "清理残留容器", None, None);
+    let _ = crate::common::utils::platform::docker_cmd_tokio()
+        .args(["rm", "-f", &rank0, &rank1, &vision_name])
+        .output()
+        .await;
+    let clean_remote = format!(
+        "{} rm -f {} {} {} >/dev/null 2>&1 || true",
+        dk,
+        sh_quote(&rank0),
+        sh_quote(&rank1),
+        sh_quote(&vision_name)
+    );
+    let _ = ssh_run(
+        &node.ip,
+        &node.ssh_user,
+        node.ssh_port,
+        key,
+        &clean_remote,
+        Duration::from_secs(20),
+    )
+    .await;
+
+    // 6. 端口检查
+    emit_prepare_run(app, model_id, 6, "检查端口占用", None, None);
     if std::net::TcpListener::bind(("0.0.0.0", params.port)).is_err() {
         bail!(
             "端口 {} 已被占用，请先释放该端口或在清单调整 PORT",
@@ -4700,38 +5024,56 @@ async fn start_tensorfold_inner(
         }
     }
 
-    let rank0 = format!("adm-tensorfold-{}-rank-0", model_id);
-    let rank1 = format!("adm-tensorfold-{}-rank-1", model_id);
-    let vision_name = format!("adm-tensorfold-{}-vision", model_id);
-
-    // 6. 清残留容器
-    let _ = crate::common::utils::platform::docker_cmd_tokio()
-        .args(["rm", "-f", &rank0, &rank1, &vision_name])
-        .output()
-        .await;
-    let clean_remote = format!(
-        "{} rm -f {} {} {} >/dev/null 2>&1 || true",
-        dk,
-        sh_quote(&rank0),
-        sh_quote(&rank1),
-        sh_quote(&vision_name)
-    );
-    let _ = ssh_run(
-        &node.ip,
-        &node.ssh_user,
-        node.ssh_port,
-        key,
-        &clean_remote,
-        Duration::from_secs(20),
-    )
-    .await;
+    // 发布「启动中」运行态：供 stop_model（取消启动）与 ADM 退出清理在就绪等待期间也能停止并清理容器；
+    // 后续任一步失败时由 start_tensorfold_dual_node 回滚并清除。
+    {
+        let st = state.st();
+        *st.running_process.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::process::id());
+        *st.running_model_id.lock().unwrap_or_else(|e| e.into_inner()) = Some(model_id.to_string());
+        *st.running_port.lock().unwrap_or_else(|e| e.into_inner()) = Some(params.port);
+        *st.running_container.lock().unwrap_or_else(|e| e.into_inner()) = Some(rank0.clone());
+        *st.running_engine.lock().unwrap_or_else(|e| e.into_inner()) = Some("tensorfold".to_string());
+        st.set_model_running(true);
+    }
 
     // 7. 内存准入（两台 MemAvailable ≥ MIN_AVAIL_GIB，每 2s 重试至 120s）
+    emit_prepare_run(app, model_id, 6, "检查两机可用内存", None, None);
     let min_avail = params.min_avail_gib;
     let wait_deadline = std::time::Instant::now() + Duration::from_secs(MIN_AVAIL_WAIT_S);
+    let mut mem_probe_fail: u32 = 0;
     loop {
-        let head_avail = head_mem_available_gib().unwrap_or(0.0);
-        let worker_avail = worker_mem_available_gib(&node, key).await.unwrap_or(0.0);
+        ensure_tensorfold_start_active(app, model_id)?;
+        let head_avail = head_mem_available_gib().ok_or_else(|| {
+            AppError::msg("读取本机可用内存失败（/proc/meminfo 缺少 MemAvailable）")
+        })?;
+        let worker_avail = match worker_mem_available_gib(&node, key).await {
+            Ok(v) => {
+                mem_probe_fail = 0;
+                v
+            }
+            Err(e) => {
+                mem_probe_fail += 1;
+                if mem_probe_fail >= PROBE_FAIL_LIMIT {
+                    bail!(
+                        "查询 worker {} 可用内存失败（连续 {} 次 SSH 探测失败）: {}",
+                        node.ip,
+                        mem_probe_fail,
+                        e
+                    );
+                }
+                tf_log(
+                    app,
+                    model_id,
+                    "WARN",
+                    &format!(
+                        "查询 worker {} 可用内存失败（{}/{}），稍后重试: {}",
+                        node.ip, mem_probe_fail, PROBE_FAIL_LIMIT, e
+                    ),
+                );
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                continue;
+            }
+        };
         if head_avail >= min_avail && worker_avail >= min_avail {
             break;
         }
@@ -4752,10 +5094,22 @@ async fn start_tensorfold_inner(
                 head_avail, worker_avail, min_avail
             ),
         );
+        emit_prepare_run(
+            app,
+            model_id,
+            6,
+            &format!(
+                "等待内存回落（head {:.1} / worker {:.1} GiB，门槛 {} GiB）",
+                head_avail, worker_avail, min_avail
+            ),
+            None,
+            None,
+        );
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
 
     // 8. 看门狗
+    ensure_tensorfold_start_active(app, model_id)?;
     spawn_watchdog(app, model_id, &node, key, &dk, &rank0, &rank1, &params);
 
     // 9. vision sidecar
@@ -4765,6 +5119,8 @@ async fn start_tensorfold_inner(
         "127.0.0.1".to_string()
     };
     let vision_addr_env: Option<String> = if params.vision {
+        ensure_tensorfold_start_active(app, model_id)?;
+        emit_prepare_run(app, model_id, 6, "启动视觉 sidecar", None, None);
         let model_dir_host = if params.vision_on_worker {
             r_model_dir(&node, model_id)
         } else {
@@ -4827,15 +5183,18 @@ async fn start_tensorfold_inner(
                 );
             }
         }
+        emit_prepare_run(app, model_id, 6, "等待视觉 sidecar 就绪", None, None);
         let deadline = std::time::Instant::now() + VISION_WAIT;
         let mut listening = false;
+        let mut vision_probe_fail: u32 = 0;
         loop {
+            ensure_tensorfold_start_active(app, model_id)?;
             if params.vision_on_worker {
                 let chk = format!(
                     "ss -ltn 2>/dev/null | awk '{{print $4}}' | grep -q ':{}$' && echo LISTEN || echo NOPE",
                     VISION_PORT
                 );
-                if let Ok((true, out, _)) = ssh_run(
+                match ssh_run(
                     &node.ip,
                     &node.ssh_user,
                     node.ssh_port,
@@ -4845,9 +5204,33 @@ async fn start_tensorfold_inner(
                 )
                 .await
                 {
-                    if out.contains("LISTEN") {
-                        listening = true;
-                        break;
+                    Ok((true, out, _)) => {
+                        vision_probe_fail = 0;
+                        if out.contains("LISTEN") {
+                            listening = true;
+                            break;
+                        }
+                    }
+                    Ok((false, out, err)) => {
+                        vision_probe_fail += 1;
+                        if vision_probe_fail >= PROBE_FAIL_LIMIT {
+                            let detail = if err.trim().is_empty() { out.trim() } else { err.trim() };
+                            bail!(
+                                "无法检查 worker vision 容器监听状态（连续 {} 次 SSH 探测失败）: {}",
+                                vision_probe_fail,
+                                detail
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        vision_probe_fail += 1;
+                        if vision_probe_fail >= PROBE_FAIL_LIMIT {
+                            bail!(
+                                "无法检查 worker vision 容器监听状态（连续 {} 次 SSH 探测失败）: {}",
+                                vision_probe_fail,
+                                e
+                            );
+                        }
                     }
                 }
             } else if std::net::TcpStream::connect_timeout(
@@ -4959,6 +5342,8 @@ async fn start_tensorfold_inner(
             .collect::<Vec<_>>()
             .join(" ")
     );
+    ensure_tensorfold_start_active(app, model_id)?;
+    emit_prepare_run(app, model_id, 6, "启动 worker rank 1 容器", None, None);
     let (ok, out, err) = ssh_run(
         &node.ip,
         &node.ssh_user,
@@ -4986,6 +5371,7 @@ async fn start_tensorfold_inner(
         &format!("已启动 worker rank1 容器 {}（docker run -d）", rank1),
     );
 
+    ensure_tensorfold_start_active(app, model_id)?;
     let head_args = build_rank_docker_args(
         &rank0,
         &image,
@@ -5000,6 +5386,7 @@ async fn start_tensorfold_inner(
         &head_envs,
         &rank0_command(&params, model_id),
     );
+    emit_prepare_run(app, model_id, 6, "启动 head rank 0 容器", None, None);
     let mut c0 = crate::common::utils::platform::docker_cmd_tokio();
     c0.args(&head_args);
     let o0 = c0
@@ -5039,6 +5426,7 @@ async fn start_tensorfold_inner(
     );
 
     // 11. 就绪等待（GET /v1/models 200；上限 2400s；同时检查两容器非 Exited/Dead）
+    emit_prepare_run(app, model_id, 6, "等待模型加载就绪（加载权重与初始化图）", None, None);
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
         .build()
@@ -5047,13 +5435,16 @@ async fn start_tensorfold_inner(
     let ready_deadline = std::time::Instant::now() + WAIT_TIMEOUT;
     let wait_started = std::time::Instant::now();
     let mut last_note: u64 = 0;
+    let mut rank0_probe_fail: u32 = 0;
+    let mut rank1_probe_fail: u32 = 0;
     loop {
+        ensure_tensorfold_start_active(app, model_id)?;
         if let Ok(resp) = client.get(&url).send().await {
             if resp.status() == reqwest::StatusCode::OK {
                 break;
             }
         }
-        if let Ok((true, out, _)) = docker_local(
+        match docker_local(
             &[
                 "ps",
                 "-a",
@@ -5066,14 +5457,38 @@ async fn start_tensorfold_inner(
         )
         .await
         {
-            let s = out.trim();
-            if s.contains("Exited") || s.contains("Dead") || s.is_empty() {
-                let tail = local_container_logs_tail(&rank0).await;
-                bail!(
-                    "head rank0 容器异常退出（等待就绪阶段{}）{}",
-                    if s.is_empty() { "，容器不存在" } else { "" },
-                    tail
-                );
+            Ok((true, out, _)) => {
+                rank0_probe_fail = 0;
+                let s = out.trim();
+                if s.contains("Exited") || s.contains("Dead") || s.is_empty() {
+                    let tail = local_container_logs_tail(&rank0).await;
+                    bail!(
+                        "head rank0 容器异常退出（等待就绪阶段{}）{}",
+                        if s.is_empty() { "，容器不存在" } else { "" },
+                        tail
+                    );
+                }
+            }
+            Ok((false, out, err)) => {
+                rank0_probe_fail += 1;
+                if rank0_probe_fail >= PROBE_FAIL_LIMIT {
+                    let detail = if err.trim().is_empty() { out.trim() } else { err.trim() };
+                    bail!(
+                        "无法检查 head rank0 容器状态（连续 {} 次 docker 探测失败）: {}",
+                        rank0_probe_fail,
+                        detail
+                    );
+                }
+            }
+            Err(e) => {
+                rank0_probe_fail += 1;
+                if rank0_probe_fail >= PROBE_FAIL_LIMIT {
+                    bail!(
+                        "无法检查 head rank0 容器状态（连续 {} 次 docker 探测失败）: {}",
+                        rank0_probe_fail,
+                        e
+                    );
+                }
             }
         }
         let st_cmd = format!(
@@ -5081,7 +5496,7 @@ async fn start_tensorfold_inner(
             dk,
             sh_quote(&rank1)
         );
-        if let Ok((true, out, _)) = ssh_run(
+        match ssh_run(
             &node.ip,
             &node.ssh_user,
             node.ssh_port,
@@ -5091,15 +5506,40 @@ async fn start_tensorfold_inner(
         )
         .await
         {
-            let s = out.trim();
-            if s.contains("Exited") || s.contains("Dead") || s.is_empty() {
-                let tail = remote_container_logs_tail(&node, key, &dk, &rank1).await;
-                let _ = local_container_logs_tail(&rank0).await;
-                bail!(
-                    "worker rank1 容器异常退出（等待就绪阶段{}）{}",
-                    if s.is_empty() { "，容器不存在" } else { "" },
-                    tail
-                );
+            Ok((true, out, _)) => {
+                rank1_probe_fail = 0;
+                let s = out.trim();
+                if s.contains("Exited") || s.contains("Dead") || s.is_empty() {
+                    let t1 = remote_container_logs_tail(&node, key, &dk, &rank1).await;
+                    let t0 = local_container_logs_tail(&rank0).await;
+                    bail!(
+                        "worker rank1 容器异常退出（等待就绪阶段{}）{}{}",
+                        if s.is_empty() { "，容器不存在" } else { "" },
+                        t1,
+                        t0
+                    );
+                }
+            }
+            Ok((false, out, err)) => {
+                rank1_probe_fail += 1;
+                if rank1_probe_fail >= PROBE_FAIL_LIMIT {
+                    let detail = if err.trim().is_empty() { out.trim() } else { err.trim() };
+                    bail!(
+                        "无法检查 worker rank1 容器状态（连续 {} 次 SSH 探测失败）: {}",
+                        rank1_probe_fail,
+                        detail
+                    );
+                }
+            }
+            Err(e) => {
+                rank1_probe_fail += 1;
+                if rank1_probe_fail >= PROBE_FAIL_LIMIT {
+                    bail!(
+                        "无法检查 worker rank1 容器状态（连续 {} 次 SSH 探测失败）: {}",
+                        rank1_probe_fail,
+                        e
+                    );
+                }
             }
         }
         let waited = wait_started.elapsed().as_secs();
@@ -5129,6 +5569,7 @@ async fn start_tensorfold_inner(
         }
         tokio::time::sleep(Duration::from_secs(5)).await;
     }
+    ensure_tensorfold_start_active(app, model_id)?;
     tf_log(
         app,
         model_id,
@@ -5140,6 +5581,7 @@ async fn start_tensorfold_inner(
     );
 
     // 12. 冒烟（失败仅 WARN，不回滚：D9）
+    emit_prepare_run(app, model_id, 6, "执行冒烟测试（17×23）", None, None);
     let smoke_client = reqwest::Client::builder()
         .timeout(Duration::from_secs(300))
         .build()
@@ -5198,17 +5640,9 @@ async fn start_tensorfold_inner(
         }
     }
 
-    // 13. 记录运行态 + 日志转发任务 + 存活监控任务 + model-started
-    {
-        let st = state.st();
-        *st.running_process.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::process::id());
-        *st.running_model_id.lock().unwrap_or_else(|e| e.into_inner()) = Some(model_id.to_string());
-        *st.running_port.lock().unwrap_or_else(|e| e.into_inner()) = Some(params.port);
-        *st.running_container.lock().unwrap_or_else(|e| e.into_inner()) = Some(rank0.clone());
-        *st.running_engine.lock().unwrap_or_else(|e| e.into_inner()) = Some("tensorfold".to_string());
-        st.set_model_running(true);
-        st.bump_model_generation();
-    }
+    ensure_tensorfold_start_active(app, model_id)?;
+
+    // 13. 日志转发任务 + 存活监控任务 + model-started（运行态已在拉起容器前发布）
     spawn_log_tasks(
         app,
         model_id,
@@ -5221,6 +5655,14 @@ async fn start_tensorfold_inner(
         params.vision_on_worker,
     );
     spawn_liveness_task(app, model_id, &node, key, &dk, &rank0, &rank1, &vision_name);
+    if ensure_tensorfold_start_active(app, model_id).is_err() {
+        // 收尾窗口内收到停止请求：撤下刚启动的任务并走回滚（rollback 会 abort 任务并删容器）
+        abort_tasks(app);
+        abort_liveness(app);
+        bail!("启动已取消（收到停止请求）");
+    }
+    state.st().bump_model_generation();
+    emit_prepare(app, model_id, 6, "done", "", None);
     let _ = app.emit(
         "model-started",
         serde_json::json!({ "model_id": model_id, "port": params.port }),
@@ -5790,6 +6232,25 @@ mod tests {
         assert!(c.ready);
         assert!(c.notes.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dir_top_files_size_sums_top_level_files_only() {
+        let dir = unique_test_dir("topsize");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.bin"), vec![0u8; 10]).unwrap();
+        std::fs::write(dir.join("b.bin"), vec![0u8; 25]).unwrap();
+        std::fs::write(dir.join("sub/c.bin"), vec![0u8; 100]).unwrap();
+        assert_eq!(dir_top_files_size(&dir), 35);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn eta_from_percent_needs_progress_and_time() {
+        let started = std::time::Instant::now();
+        assert_eq!(eta_from_percent(started, 0), None);
+        assert_eq!(eta_from_percent(started, 100), None);
+        assert_eq!(eta_from_percent(started, 50), None); // elapsed < 1s 时不给估算
     }
 }
 

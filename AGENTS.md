@@ -65,7 +65,7 @@ scripts/docker/     ComfyUI / TensorFold 镜像构建脚本与随仓库静态资
 | `model-started` / `model-stopped` | `model_id`、`port` |
 | `image-push-progress` / `model-sync-progress` | `ip`、`phase`、`percent`、`detail` |
 | `dgx-zero-deploy` | `step`、`phase`、`detail` |
-| `tensorfold-prepare` | `model_id`、`step`、`phase`、`detail`、`percent`（可选） |
+| `tensorfold-prepare` | `model_id`、`step`（0..=5 准备步骤；6 启动阶段）、`phase`、`detail`（`run` 时为当前动作）、`percent` / `eta_secs`（可选） |
 | `sudo-permission-fixed` | `group`、`verified`、`needLogout` |
 | `model-log` | `model_id`、`line`、`source` |
 
@@ -101,5 +101,5 @@ scripts/docker/     ComfyUI / TensorFold 镜像构建脚本与随仓库静态资
 | `doc/logging.md` | 统一 JSONL 运行日志：schema、分类、jq 查询与 AI 分析用法 |
 | `doc/minimax-h3-single-node-deploy-plan.md` | MiniMax-H3（ComfyUI）方案 |
 | `doc/deepseek-v41-flash-1214-dual-node-deploy-plan.md` | DeepSeek-V4.1-Flash-1214 双机部署实施规格（2× DGX Spark · TensorFold EXL3，已实现 v1） |
-| `doc/python-uv-fastapi-refactor-plan.md` | Rust → Python + uv + FastAPI 重构方案（契约/结构/模块映射/阶段/验收，未施工） |
+| `doc/python-uv-fastapi-refactor-plan.md` | Rust → Python + uv + FastAPI 重构实施规格（契约/接口/模块映射/任务分解/验收/实施记录，未施工） |
 | `doc/model.json` | 模型清单示例 |

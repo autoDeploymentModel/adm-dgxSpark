@@ -453,6 +453,7 @@ const EN = {
   "第二轨 B（对端）IP": "Rail 2 B (peer) IP",
   // ===== model_list.js（TensorFold 启动按钮阶段状态） =====
   "检测准备状态...": "Checking setup status...",
+  "检测准备状态": "Checking setup status",
   "准备中...": "Preparing...",
   "准备 ": "Preparing ",
   "预检": "Preflight",
@@ -462,7 +463,18 @@ const EN = {
   "就绪": "Ready",
   "同步镜像": "Syncing image",
   "同步": "Syncing",
+  "同步镜像到 worker": "Syncing image to worker",
+  "同步模型": "Syncing model",
   "准备失败": "Preparation failed",
+  "秒": "s",
+  "分": "m",
+  "小时": "h",
+  "预计剩余 ": "~",
+  "已用时 ": "elapsed ",
+  "即将完成": "almost done",
+  "检查准备项": "Checking setup items",
+  "检查启动配置": "Checking launch settings",
+  "下载 Engram 源文件": "Downloading Engram source files",
   "请先停止当前运行的模型再启动": "Stop the running model before starting another",
 };
 

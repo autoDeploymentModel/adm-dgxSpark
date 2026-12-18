@@ -789,18 +789,25 @@ pub(crate) async fn modelscope_fetch_repo_to(
                 } else {
                     0
                 };
-                app_c
-                    .emit(
-                        "download-progress",
-                        serde_json::json!({
-                            "model_id": &mid,
-                            "progress": overall,
-                            "speed": speed,
-                            "file": &fname,
-                            "type": "model",
-                        }),
-                    )
-                    .ok();
+                // 预计剩余秒数（仅已知总量且速度有效时给出；进度为整数百分比，误差随进度收窄）
+                let eta_secs = if total > 0 && speed > 0 && overall < 99 {
+                    let rem = total as f64 * (100.0 - overall as f64) / 100.0;
+                    let secs = (rem / speed as f64).round();
+                    if secs > 0.0 { Some(secs as u64) } else { None }
+                } else {
+                    None
+                };
+                let mut ev = serde_json::json!({
+                    "model_id": &mid,
+                    "progress": overall,
+                    "speed": speed,
+                    "file": &fname,
+                    "type": "model",
+                });
+                if let Some(e) = eta_secs {
+                    ev["eta_secs"] = serde_json::json!(e);
+                }
+                app_c.emit("download-progress", ev).ok();
                 if let Ok(mut map) = app_c.st().downloading_progress.lock() {
                     map.insert(mid.clone(), overall);
                 }
@@ -5604,6 +5611,31 @@ async fn start_model_inner(
     // 仅支持 Docker 容器化部署（safetensors 目录模型）
     Err(AppError::msg("当前仅支持推理引擎（safetensors 目录）模型，请下载新版模型后重试"))
 }
+async fn local_container_presence(name: &str) -> Option<bool> {
+    let mut c = crate::common::utils::platform::docker_cmd_tokio();
+    c.args(["container", "inspect", "--format", "{{.Id}}", name])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    match tokio::time::timeout(std::time::Duration::from_secs(5), c.output()).await {
+        Ok(Ok(o)) if o.status.success() => Some(true),
+        Ok(Ok(o)) => {
+            let msg = format!(
+                "{} {}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            );
+            if msg.contains("No such") || msg.contains("no such") || msg.contains("not found") {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 pub async fn stop_model(app: Arc<Ctx>, state: Arc<Ctx>) -> Result<(), AppError> {
     let pid = {
         let pid_lock = state.running_process.lock().map_err(|e| e.to_string())?;
@@ -5624,8 +5656,10 @@ pub async fn stop_model(app: Arc<Ctx>, state: Arc<Ctx>) -> Result<(), AppError> 
     let mut is_tensorfold_container = false;
     if let Some(container_name) = container {
         is_tensorfold_container = container_name.starts_with("adm-tensorfold-");
-        // 多机模式（容器名 adm-vllm-<model>-rank-0）：先 SSH 停止所有远端节点容器
-        if container_name.ends_with("-rank-0") {
+        let tensorfold_rank0 = is_tensorfold_container && container_name.ends_with("-rank-0");
+        // 多机模式（容器名 adm-vllm-<model>-rank-0）：先 SSH 停止所有远端节点容器；
+        // TensorFold 延后到本机 rank0 确认停止后再停 worker rank1 / 清理 sidecar，避免本机停止失败留下半停状态。
+        if container_name.ends_with("-rank-0") && !tensorfold_rank0 {
             if !model_id.is_empty() {
                 let (mn, _) = load_multi_node_config(&app);
                 let key: Option<String> = if mn.ssh_key_path.trim().is_empty() {
@@ -5642,36 +5676,70 @@ pub async fn stop_model(app: Arc<Ctx>, state: Arc<Ctx>) -> Result<(), AppError> 
             }
         }
         // docker stop/rm 放进 spawn_blocking 并整体限时：docker CLI 卡死（守护进程无响应等）
-        // 时最多等待 20s 即放弃，避免"关闭模型"永久无响应
-        let timeout = tokio::time::timeout(
+        // 时最多等待 20s 即放弃，避免"关闭模型"永久无响应；随后用 docker inspect 复核容器确实已移除。
+        let outcome = tokio::time::timeout(
             std::time::Duration::from_secs(20),
             tokio::task::spawn_blocking({
                 let name = container_name.clone();
                 move || {
-                    let _ = crate::common::utils::platform::docker_cmd()
+                    let stop_ok = crate::common::utils::platform::docker_cmd()
                         .args(["stop", "-t", "5", &name])
-                        .output();
-                    let _ = crate::common::utils::platform::docker_cmd()
+                        .output()
+                        .map(|o| o.status.success())
+                        .unwrap_or(false);
+                    let rm_ok = crate::common::utils::platform::docker_cmd()
                         .args(["rm", "-f", &name])
-                        .output();
+                        .output()
+                        .map(|o| o.status.success())
+                        .unwrap_or(false);
+                    stop_ok || rm_ok
                 }
             }),
         )
         .await;
-        if timeout.is_err() {
+        let cmd_ok = matches!(&outcome, Ok(Ok(true)));
+        if outcome.is_err() {
             crate::common::utils::logger::write_log(
                 "WARN",
                 "MODEL",
-                &format!("[{}] docker stop/rm 超时（20s），改用进程树强杀兜底", container_name),
+                &format!(
+                    "[{}] docker stop/rm 超时（20s），尝试进程树兜底并按 docker inspect 复核容器状态",
+                    container_name
+                ),
             );
-            // 容器清理失败才兜底强杀 docker CLI（内部带进程名校验，防 pid 复用误杀会话进程）
+            // 仅在 pid 仍是已知模型进程（docker CLI 等）时才会生效；TensorFold 的 pid 是 ADM 自身，会被校验跳过
             crate::common::utils::platform::kill_process_tree(pid);
-        } else {
+        } else if cmd_ok {
             crate::common::utils::logger::write_log(
                 "INFO",
                 "MODEL",
                 &format!("[{}] 容器已成功停止，docker CLI 随 stop 退出，跳过进程树强杀", container_name),
             );
+        } else {
+            crate::common::utils::logger::write_log(
+                "WARN",
+                "MODEL",
+                &format!("[{}] docker stop/rm 返回失败，按 docker inspect 复核容器状态", container_name),
+            );
+        }
+        if local_container_presence(&container_name).await != Some(false) {
+            let msg = format!(
+                "[{}] 停止容器 {} 未确认完成（docker 无响应或容器仍存在），保持模型运行态，请稍后重试或手动执行 docker rm -f {}",
+                model_id, container_name, container_name
+            );
+            crate::common::utils::logger::write_log("ERROR", "MODEL", &msg);
+            return Err(AppError::msg(msg));
+        }
+        if tensorfold_rank0 && !model_id.is_empty() {
+            let (mn, _) = load_multi_node_config(&app);
+            let key: Option<String> = if mn.ssh_key_path.trim().is_empty() {
+                None
+            } else {
+                Some(mn.ssh_key_path.trim().to_string())
+            };
+            let base = container_name.strip_suffix("-rank-0").unwrap_or(&container_name);
+            stop_remote_containers(&app, &mn, key.as_deref(), base, 1).await;
+            crate::pages::tensorfold::cleanup_tensorfold_sidecars(&app, &mn, key.as_deref()).await;
         }
     }
     // 非容器模式（异常残留状态）：仍按进程名校验兜底强杀

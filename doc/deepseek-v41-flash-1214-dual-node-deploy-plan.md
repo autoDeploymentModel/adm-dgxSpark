@@ -30,8 +30,8 @@
 
 1. **只新增 `engine == "tensorfold"` 分支**：`start_model_inner` 在 `comfyui` 分支之后、目录模型通用分支之前分发到 `tensorfold::start_tensorfold_dual_node`；其它引擎零改动。
 2. **`Settings` / `config.json` 只新增 §4.7 的 `MultiNodeArgs` 双轨三字段**（`dual_rail` / `rail2_ip_a` / `rail2_ip_b`，均 `#[serde(default)]` 向后兼容旧配置）；TensorFold 参数只由清单 `vllm_env` 解析（§4.2）；不改 `RemoteModel`。`AppState` 可新增运行时锁字段（允许；非配置）。
-3. **单入口 + 幂等 + 互斥**：`tensorfold_prepare` 探测已完成步骤并跳过；与 `start_model` / `stop_model` / `download_model` 互斥（`AppState.tensorfold_busy: Mutex<Option<String>>` + RAII 守卫；模型运行中拒绝 prepare）。
-4. **启动顺序**：清残留 → 内存准入 → 看门狗 → vision sidecar → **rank1（worker）** → **rank0（head）** → 就绪轮询 → 冒烟；任一失败全量回滚（两 rank 容器 + vision + 看门狗 + 运行态）。
+3. **单入口 + 幂等 + 互斥**：`tensorfold_prepare` 探测已完成步骤并跳过；与 `start_model` / `stop_model` / `download_model` 互斥（`AppState.tensorfold_busy: Mutex<Option<String>>` + RAII 守卫；模型运行中或 `start_in_progress` 中拒绝 prepare，获锁后复核两者）。
+4. **启动顺序**：清残留 → 端口检查 → 发布「启动中」运行态（供 `stop_model` 取消与退出清理）→ 内存准入 → 看门狗 → vision sidecar → **rank1（worker）** → **rank0（head）** → 就绪轮询 → 冒烟；任一失败全量回滚（两 rank 容器 + vision + 看门狗 + 运行态）。启动/准备/存活探测连续 3 次 SSH 或 docker 失败按探测失败立即报错，不空等超时。
 5. 事件只经 `ctx.emit`，用户日志只经 `logger::model_log(ctx, model_id, level, tag, line, "stdout"|"stderr")`；既有事件名/字段不得改。
 6. SSH 只用密钥 `common::ssh::ssh_run`；远端命令逐参 `sh_quote`；rank-secret 不进日志 / 事件 / argv。
 7. 运行环境仅 Linux（对象固定 `dgx-spark-128G`）；非 Linux 报错「仅支持 Linux DGX Spark」。
@@ -267,12 +267,12 @@ docker run --rm --entrypoint tf-dsv41 "tensorfold-dsv41:dsv41-mul1-tp2-$HASH" --
   "running": false
 }
 ```
-说明：`prepared.ready = 指纹文件存在 && fingerprintMatch`；`prepared.fingerprintMatch = 当前计算指纹 == 文件内容`；`link.ok` = 链路探测流程成功（主轨 head 路由/网卡/HCA/RoCEv2 GID 就绪且 worker 双向可达；第二轨不可达只降级并在 `detail` 记 WARN，不算 `false`）；`headRails` / `workerRails` 为 HCA 列表（首项主轨；双轨探活后 2 项；`dual_rail=false` 或降级时 1 项）；`missing` 为主权重相对缺失文件名（≤8 条）。
+说明：`prepared.ready = 指纹文件存在 && fingerprintMatch`；`prepared.fingerprintMatch = 当前计算指纹 == 文件内容`；`assets.ready` 要求本地必需产物非空、`ref-bundle.stamp` == 当前内嵌清单哈希且 worker 对应目录文件数/总字节一致；`engram.srcReady` 仅表示源缓存存在（打包成功后源缓存即删除，前端启动前检查不再以 `srcReady` 为条件，只要求 `packedR0 && packedR1`）；`link.ok` = 链路探测流程成功（主轨 head 路由/网卡/HCA/RoCEv2 GID 就绪且 worker 双向可达；第二轨不可达只降级并在 `detail` 记 WARN，不算 `false`）；`headRails` / `workerRails` 为 HCA 列表（首项主轨；双轨探活后 2 项；`dual_rail=false` 或降级时 1 项）；`missing` 为主权重相对缺失文件名（≤8 条）。
 
 ### 4.5 SSE 事件
 
-- **新增** `tensorfold-prepare`：`{ "model_id": String, "step": 0..=5, "phase": "start"|"skip"|"run"|"done"|"error", "detail": String, "percent": u8? }`；`step` 含义：0 预检、1 镜像、2 权重、3 Engram、4 资产、5 指纹。每步开始发 `start`（已完成发 `skip`，仍发一次）、结束发 `done`；详细日志另走 `model-log`。必须在 `web/index.html init()` 的全局监听转发列表里注册（同 `dgx-zero-deploy`，永不释放）。
-- **复用**：`model-started` / `model-stopped`（`model_id` + `port`）、`model-log`、`download-progress` / `download-complete` / `download-cancelled`（主权重）、`image-push-progress`（镜像同步：`ip`、`phase`、`percent`、`detail`）、`model-sync-progress`（权重/资产 rsync）、`model-pull-progress`（仅现有下载流程可能触发）。
+- **新增** `tensorfold-prepare`：`{ "model_id": String, "step": 0..=6, "phase": "start"|"skip"|"run"|"done"|"error", "detail": String, "percent": u8?, "eta_secs": u64? }`；`step` 含义：0 预检、1 镜像、2 权重、3 Engram、4 资产、5 指纹；6 = 启动阶段（`start_model` 期间上报，不属准备步骤）。每步开始发 `start`（已完成发 `skip`，仍发一次）、结束发 `done`；`run` 为细化进行中事件：`detail` 为当前具体动作（如 `同步主权重到 worker <ip>` / `打包 rank 0 Engram（已写入 X / Y GiB）` / `等待模型加载就绪`），`percent` 与 `eta_secs` 能估算时给出（镜像同步按已传输字节/速度、rsync 按已用时间与百分比、Engram 打包轮询输出目录体积按约 94.6 GiB 目标、Engram 下载带 `download-progress.eta_secs`）；长耗时无输出步骤（打包 / 资产生成 / AOT 编译）每 2s 发心跳。详细日志另走 `model-log`。必须在 `web/index.html init()` 的全局监听转发列表里注册（同 `dgx-zero-deploy`，永不释放）。
+- **复用**：`model-started` / `model-stopped`（`model_id` + `port`）、`model-log`、`download-progress` / `download-complete` / `download-cancelled`（主权重；ModelScope Engram 下载的 `download-progress` 额外带 `eta_secs` 可选字段）、`image-push-progress`（镜像同步：`ip`、`phase`、`percent`、`detail`）、`model-sync-progress`（权重/资产 rsync）、`model-pull-progress`（仅现有下载流程可能触发）。
 - 文档同步：`doc/web-cli-implementation-spec.md` 命令表 + 事件表；`AGENTS.md` 事件表 / 引擎分发 / 文档表。
 
 ### 4.6 前端（`web/views/model_list.js`，不改 `index.html` 路由/导航）
@@ -282,14 +282,15 @@ docker run --rm --entrypoint tf-dsv41 "tensorfold-dsv41:dsv41-mul1-tp2-$HASH" --
 3. 卡片：
    - 不提供卡片「准备」按钮（删除原 `data-tf-prep-btn` / `准备 ✓` / `准备 未就绪` 按钮）；不提供准备弹窗与「启动前检查未通过」提示弹窗。
    - 「下载」沿用现有 `handleDownload`（主权重通过清单 `model_download_files` 下载）。
-   - 「启动」：点击后置位 `S().startingModelId`（按钮禁用并显示阶段文本 `S().startStatusText[modelId]`），先调 `tensorfold_setup_status({ modelId })`：全部准备步骤（镜像 `image.local && image.worker`、主权重 `weights.localReady && weights.workerReady`、Engram `engram.srcReady && packedR0 && packedR1`、资产 `assets.ready`、指纹 `prepared.ready`）已就绪直接走 `start_model`；有未完成项则直接调用 `tensorfold_prepare({ modelId })`（幂等跳过已完成步骤）后继续 `start_model`（清单 `vllmEnv` 由现有逻辑透传）。状态拉取失败同样尝试 `tensorfold_prepare`；错误经 toast 展示，不弹窗。
+   - 「启动」：点击后置位 `S().startingModelId`（按钮禁用并显示阶段文本 `S().startStatusText[modelId]`），先调 `tensorfold_setup_status({ modelId })`：全部准备步骤（镜像 `image.local && image.worker`、主权重 `weights.localReady && weights.workerReady`、Engram `engram.packedR0 && packedR1`（打包完成后源缓存已删除，不再要求 `srcReady`）、资产 `assets.ready`、指纹 `prepared.ready`）已就绪直接走 `start_model`；有未完成项则直接调用 `tensorfold_prepare({ modelId })`（幂等跳过已完成步骤）后继续 `start_model`（清单 `vllmEnv` 由现有逻辑透传）。状态拉取失败同样尝试 `tensorfold_prepare`；错误经 toast 展示，不弹窗。
    - 运行中：保留「关闭模型」；`engine=tensorfold` **隐藏「查看模型」**（无 WebUI；测试走底部「测试」Tab）。
-4. 「启动」按钮阶段状态（`S().startStatusText[modelId]`，切页/重进 `renderModelTable` 时恢复）：
-   - `检测准备状态...` → `准备中...` → `准备 <步骤>...`（步骤：预检/镜像/主权重/Engram/资产/就绪）→ `启动中...` → `已启动`；
-   - 自动准备期间按事件刷新：`tensorfold-prepare`（step/phase → 阶段文案）、`image-push-progress`（`同步镜像 N%`）、`model-sync-progress`（`detail`，如 `主权重 · 45%`）、`download-progress`（Engram 下载 `下载 N%`；完成后回到当前步骤文案）；`start_model` 期间沿用 `model-pull-progress`（如有）；
-   - 自动准备结束（成功/失败）清理 `downloadingModels[modelId]` 与阶段文本；成功由 `model-started` 事件接管，失败 toast `启动失败: <原因>` 并恢复可点「启动」。
-5. `handleTauriEvent`：`tensorfold-prepare` / `image-push-progress` / `model-sync-progress` / `download-progress` 驱动上述按钮状态；`model-started` / `model-stopped` 刷新卡片与 status；不再有弹窗/步骤列表渲染。
-6. `web/i18n.js` 补 EN 词条；`web/types.d.ts` 补 `tensorfoldStatus` / `startStatusText` 类型并移除 `tensorfoldPrepare`；`pnpm typecheck` 必须通过。样式不新增全局 reset，不改 `index.html` 的 nav / routes（只加全局事件转发）。
+4. 卡片启动状态（`S().startViews[modelId]` 实时视图 + `S().startStatusText[modelId]` 文本兜底；`mount` 内 1s 定时器刷新已用时 / 预计剩余倒计时）：
+   - 卡片新增状态块（`.card-start-status`）：标题（`准备 主权重` / `启动中` / `检测准备状态`）+ 百分比 + 详情行（后端 `detail` 当前动作 · 速度 · `预计剩余 X 分 Y 秒` 或 `已用时 X`）；「启动」按钮同步显示 `准备 <步骤> N%` / `启动中 <已用时>`（不再长期停留在泛化的「准备中...」）。
+   - 状态流转：`检测准备状态...` → 准备步骤 0..=5（预检/镜像/主权重/Engram/资产/就绪；每步 `start` 后由 `run` 细化当前动作）→ 步骤 6 启动阶段（校验指纹与镜像 / 同步配置与密钥 / 链路探测 / 清残留 / 端口检查 / 发布启动中运行态 / 内存准入 / 视觉 sidecar / 启动 rank1、rank0 / 等待模型加载就绪 / 冒烟测试）→ `已启动`。
+   - 自动准备期间按事件刷新：`tensorfold-prepare`（step/phase/detail/percent/eta_secs → 视图）、`image-push-progress`（同步镜像百分比）、`model-sync-progress`（rsync 百分比与 detail）、`download-progress`（Engram 下载百分比/速度/eta_secs；无 `eta_secs` 时前端按百分比采样速率估算 ETA）；`start_model` 期间沿用 `model-pull-progress`（如有）。
+   - 自动准备结束（成功/失败）清理 `downloadingModels[modelId]`、`startViews[modelId]` 与阶段文本；成功由 `model-started` 事件接管，失败 toast `启动失败: <原因>` 并恢复可点「启动」。
+5. `handleTauriEvent`：`tensorfold-prepare` / `image-push-progress` / `model-sync-progress` / `download-progress` 驱动上述状态；`model-started` / `model-stopped` 刷新卡片与 status 并清空视图；不再有弹窗/步骤列表渲染。
+6. `web/i18n.js` 补 EN 词条；`web/types.d.ts` 补 `tensorfoldStatus` / `startStatusText` / `startViews` 类型并移除 `tensorfoldPrepare`；`pnpm typecheck` 必须通过。样式不新增全局 reset，不改 `index.html` 的 nav / routes（只加全局事件转发）。
 
 ### 4.7 设置页双轨配置（`web/views/settings.js` + `crates/adm-core/src/common/types.rs`）
 
@@ -334,7 +335,7 @@ docker run --rm --entrypoint tf-dsv41 "tensorfold-dsv41:dsv41-mul1-tp2-$HASH" --
 
 ### 5.2 准备流水线（`tensorfold_prepare`，幂等）
 
-前置：`fetch_model_list()` 找 `model_id` 条目（找不到报错）；解析 `vllm_env` → `TensorfoldParams`；读 `Settings.multi_node_args`；检查 `running_process` 为空（否则报错「请先停止当前模型再准备」）；取得 `tensorfold_busy` RAII 锁（占用中 → 冲突错误）。同步与远端操作均走 `ssh_run` + `sh_quote`；每步开始/跳过/完成/失败按 §4.5 发 `tensorfold-prepare`，细节走 `model_log`（tag `TENSORFOLD`）。
+前置：`fetch_model_list()` 找 `model_id` 条目（找不到报错）；解析 `vllm_env` → `TensorfoldParams`；读 `Settings.multi_node_args`；检查 `running_process` 为空（否则报错「请先停止当前模型再准备」）与 `start_in_progress` 为 false（否则报错「模型正在启动中，请稍候再准备」）；取得 `tensorfold_busy` RAII 锁（占用中 → 冲突错误）并复核两者，避免与 `start_model` 入口瞬时检查交错。同步与远端操作均走 `ssh_run` + `sh_quote`；每步开始/跳过/完成/失败按 §4.5 发 `tensorfold-prepare`，细节走 `model_log`（tag `TENSORFOLD`）。`run` 细化事件：每步内部按当前动作上报（预检子项 / 镜像检查与传输 / rsync 百分比+ETA / Engram 下载与两 rank 打包体积轮询 / 资产四条命令与 AOT 编译心跳）；`run_docker_step` 对长耗时步骤每 2s 发心跳，Engram 打包按输出目录顶层文件体积 / `ENGRAM_PACK_BYTES`（约 94.6 GiB）估算百分比与 ETA。
 
 | step | 完成判定（满足即 `skip`） | 未完成时动作 |
 |---|---|---|
@@ -342,10 +343,10 @@ docker run --rm --entrypoint tf-dsv41 "tensorfold-dsv41:dsv41-mul1-tp2-$HASH" --
 | 1 镜像 | 本机 `docker image inspect <engine_image>` 成功（worker 是否一致由同步段处理） | 本机缺失 → Err「镜像 <image> 不存在：请先在本机执行 scripts/docker/dsv41-tensorfold/build-image.sh（§3.4）」；worker 缺失或镜像 ID/ident 与本机不同 → `docker save <image> \| ssh worker docker load`（流式转发，`image-push-progress` 事件：`ip` / `phase` / `percent` / `detail`），随后 worker `docker image inspect` 复核 |
 | 2 权重 | `<data>/models/<model_id>` 通过校验 + worker `<node.model_dir>/<model_id>/.done` 存在且大小一致（可选抽样） | 本地缺文件 → Err「请先下载模型」；本地量化校验失败 → Err；worker 未就绪 → `rsync -a --delete <local>/ <worker>:<remote>/`（`model-sync-progress`），完成后校验 `.done` 存在（必要时从本地补同步） |
 | 3 Engram | `engram-l1-r{0,1}of2.bin` + `engram-l14-r{0,1}of2.bin` 在本机 r0 目录与 worker r1 目录均存在且非空 | staging `<data>/tensorfold/cache/engram-src-<rev8>/` 缺文件 → 优先 ModelScope 国内镜像直连下载 4 文件（`https://www.modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/master/<file>`，`modelscope_fetch_repo_to`：`download_with_resume` Range 断点续传 `.part` + `download-progress` 进度），失败记 WARN 回退 hfd 下载（`hf-mirror`/代理/续传；`deepseek-ai/DeepSeek-V4.1-Flash-1214@rev` include 4 文件）；缓存自愈：大小不符或 0 字节残留删除重下，`<分片>.part`（不超过预期）保留断点续传，超预期 `.part` 与旧 `.aria2` 清理；校验两 shard 字节数，下载后仍不符则清理损坏分片并自动重下（共 2 次尝试），仍失败才报错；r0 打包到 `…/engram-<rev8>-r0/`；r1 打包到 `…/engram-<rev8>-r1-stage/` → rsync 到 worker `~/.cache/dsv41-tensorfold/engram-<rev8>-r1/` → 删 staging |
-| 4 资产 | assets 目录含 `engram-token-map.bin`、`rope.bin`（字节数 = `16+2*(C+2048)*64*4`）、`sigs.json`、`aot/aot.json`，且 worker 对应目录一致（大小 / 抽样） | 落地参考树到 `<data>/tensorfold/refs/`（`materialize_ref_bundle`：从**二进制内嵌的参考树** `scripts/docker/dsv41-tensorfold/ref-bundle/`（`pages/tensorfold_ref_bundle.rs` 的 `REF_BUNDLE_FILES`）解压出 `tf-<rev8>` 与 `tools-<rev8>`，按 `SHA256SUMS` 逐文件校验，**不访问 GitHub / 不走下载**）；依次执行 §3.2 四条命令（容器 `--network none`，compile `--gpus all`，`--user uid:gid`）；断言产物非空；rsync assets → worker |
+| 4 资产 | assets 目录含 `engram-token-map.bin`、`rope.bin`（字节数 = `16+2*(C+2048)*64*4`）、`sigs.json`、`aot/aot.json`，且 `ref-bundle.stamp` == 当前内嵌清单哈希、worker 对应目录一致（大小 / 抽样） | 落地参考树到 `<data>/tensorfold/refs/`（`materialize_ref_bundle`：从**二进制内嵌的参考树** `scripts/docker/dsv41-tensorfold/ref-bundle/`（`pages/tensorfold_ref_bundle.rs` 的 `REF_BUNDLE_FILES`）解压出 `tf-<rev8>` 与 `tools-<rev8>`，按 `SHA256SUMS` 逐文件校验，**不访问 GitHub / 不走下载**）；若 `assets-*/ref-bundle.stamp` 不等于当前内嵌清单哈希，先清除旧派生资产（`sigs.json` / `rope.bin` / `needs-r*.json` / `aot/`）再重生成；依次执行 §3.2 四条命令（容器 `--network none`，compile `--gpus all`，`--user uid:gid`）；断言产物非空；`rsync -a --delete` assets → worker 后按远端全目录文件数 + 总字节校验一致（`assets_remote_match`，不再用 `echo stat …` 的失效脚本） |
 | 5 指纹 | 指纹文件内容 == 当前计算指纹 | 计算并原子写入 `<data>/tensorfold/state/prepared`（tmp + rename）；`ready` 状态随之成立 |
 
-**指纹 `prepared_fingerprint`**（字段顺序固定，`key=value` 逐行或拼接，最终 sha256 前 16 位或完整保存均可；须包含全部字段）：`engine=ashhart/TensorFold@83b5b7f18657`、`image=<engine_image 本地 image ident（`.RootFS.Layers+.Config.Env+.Config.Entrypoint+.Config.Cmd+.Config.WorkingDir` 的 sha256，或 image ID）>`、`model=<model_dir>@sha256(config.json+index.json) 前 16 位`、`wmodel=<worker_model_dir>`、`engram=<ENGRAM_ID>@<rev>`、`assets=<assets_dir>`、`context=<CONTEXT>`、`pool=<POOL_TOKENS>`、`kv_split=<KV_SPLIT>`、`parallel=<PARALLEL>`、`drafts=<DRAFTS>`、`worker=<worker ip>`。
+**指纹 `prepared_fingerprint`**（字段顺序固定，`key=value` 逐行或拼接，最终 sha256 前 16 位或完整保存均可；须包含全部字段）：`engine=ashhart/TensorFold@83b5b7f18657`、`bundle=<ref_bundle_manifest_hash()：内嵌 REF_BUNDLE_FILES 中 SHA256SUMS 内容 sha256 前 16 位>`、`image=<engine_image 本地 image ident（`.RootFS.Layers+.Config.Env+.Config.Entrypoint+.Config.Cmd+.Config.WorkingDir` 的 sha256，或 image ID）>`、`model=<model_dir>@sha256(config.json+index.json) 前 16 位`、`wmodel=<worker_model_dir>`、`engram=<ENGRAM_ID>@<rev>`、`assets=<assets_dir>`、`context=<CONTEXT>`、`pool=<POOL_TOKENS>`、`kv_split=<KV_SPLIT>`、`parallel=<PARALLEL>`、`drafts=<DRAFTS>`、`worker=<worker ip>`。
 
 ### 5.3 启动（`start_tensorfold_dual_node`）
 
@@ -353,20 +354,20 @@ docker run --rm --entrypoint tf-dsv41 "tensorfold-dsv41:dsv41-mul1-tp2-$HASH" --
 2. 镜像预检：本机 + worker `docker image inspect <image>` 必须存在（不拉取）。
 3. 写/同步小文件：内嵌 seccomp → head state 目录 + scp 到 worker state（chmod 600）；rank-secret 不存在则生成（32 随机字节 base64，mode 600）+ scp 到 worker + chmod 700 目录；vision 内嵌文件写到 `<data>/tensorfold/vision/`（`VISION_ON_WORKER=1` 时同步 worker）。
 4. 链路探测（§5.5，默认双轨；读 `mn.dual_rail`）→ 得 head/worker 源地址、主网卡、HCA 列表（主轨 + 探活后的第二轨）与 GID index；`TF_TP_MASTER` = head 源地址（`FABRIC_PEER` 非空时以它作为对端起始地址参与探测）；第二轨不可达 WARN 并降级单轨（不阻断启动）。
-5. 端口检查：本机 bind 测试 `PORT` 与 `dist_init_port`；`VISION=1` 时 vision 所在主机（本机 bind 或 ssh 远端 `ss -ltn`）`18950` 空闲。
-6. 清残留：本机与 worker `docker rm -f` 三个容器名（忽略失败）。
-7. 内存准入：本机 + worker `MemAvailable`（GiB，`/proc/meminfo`）均 ≥ `MIN_AVAIL_GIB`；不足时每 2 s 重试至 `MIN_AVAIL_WAIT_S=120s`，仍不足 → Err（提示停其它容器 / 调低清单 `POOL_TOKENS` / 设 `VISION_ON_WORKER=1`）。
+5. 清残留（先于端口检查，避免上次崩溃残留容器占端口）：本机与 worker `docker rm -f` 三个容器名（忽略失败）。
+6. 端口检查：本机 bind 测试 `PORT` 与 `dist_init_port`；`VISION=1` 时 vision 所在主机（本机 bind 或 ssh 远端 `ss -ltn`）`18950` 空闲。随后发布「启动中」运行态（`running_process` / `running_model_id` / `running_port` / `running_container`=rank0 / `running_engine="tensorfold"`，`set_model_running(true)`）：启动期间可被 `stop_model` 取消、ADM 退出时由 `cleanup_processes` 清理；各阶段与轮询前检测取消（`running_model_id` 不再匹配或 `stop_expected` 命中 → Err「启动已取消（收到停止请求）」并回滚）。
+7. 内存准入：本机 + worker `MemAvailable`（GiB，`/proc/meminfo`）均 ≥ `MIN_AVAIL_GIB`；不足时每 2 s 重试至 `MIN_AVAIL_WAIT_S=120s`，仍不足 → Err（提示停其它容器 / 调低清单 `POOL_TOKENS` / 设 `VISION_ON_WORKER=1`）。本机读取失败 / worker SSH 查询连续 3 次失败 → 直接 Err（不把 SSH 失败折算成 0 GiB 或空等）。
 8. 启动看门狗（§5.6）并存 `AbortHandle`。
-9. `VISION=1` 时起 sidecar（§3.3；本地 `docker run -d` 或 ssh 远端），轮询目标主机 18950 监听 ≤300s，失败 → 回滚 Err。
+9. `VISION=1` 时起 sidecar（§3.3；本地 `docker run -d` 或 ssh 远端），轮询目标主机 18950 监听 ≤300s（worker SSH 探测连续 3 次失败即 Err），失败 → 回滚 Err。
 10. 先起 rank1（worker）：一次 `ssh_run` 执行 `docker run -d --name <rank1> <通用参数> <挂载> <env -e 列表> <image> tf-dsv41 follow /model /assets`（docker 前缀按远端 `sudo -n` 探测结果）；随后起 rank0（head）：本地 `docker run -d --name <rank0> … <image> tensorfold-dsv41 serve …`。两 rank env = 固定基线 + 派生 + 每 rank（§3.3）+ 清单透传（冲突已在校验排除）。
-11. 就绪等待：每 5 s 轮询 `GET http://127.0.0.1:<PORT>/v1/models`（reqwest 超时 ≤5s，200 即就绪，上限 2400s）；每轮检查本地/远端容器 `docker ps -a --filter name=<container> --format '{{.Names}} {{.Status}}'`（Exited/Dead → 抓 `docker logs --tail 50` → 回滚 Err）；超时 → 回滚 Err。
+11. 就绪等待：每 5 s 轮询 `GET http://127.0.0.1:<PORT>/v1/models`（reqwest 超时 ≤5s，200 即就绪，上限 2400s）；每轮检查本地/远端容器 `docker ps -a --filter name=<container> --format '{{.Names}} {{.Status}}'`（Exited/Dead → 抓两侧 `docker logs --tail 50`（rank1 退出同时带 head 与 worker 日志）→ 回滚 Err）；本地 docker / worker SSH 探测连续 3 次失败 → 以具体探测错误回滚 Err（不再空等 2400s 误报超时）；每轮前检测取消标记；超时 → 回滚 Err。
 12. 冒烟（§3.3）；失败只记 WARN（D9）。
-13. 记录运行态（`running_model_id` / `running_container` = rank0 容器名 / `running_model_port` = PORT / `engine_lock = "tensorfold"`）；启动日志转发任务（rank0 本地、rank1 SSH、vision 各自 `docker logs -f --tail 0` → `model_log`）+ 存活监控任务（rank1 退出 → 停 rank0 并记 ERROR、触发停模型流程）；`ctx.emit("model-started", {"model_id", "port"})`。
-14. 失败回滚（任一步 Err）：abort 看门狗 + 日志/监控任务 → 停并删 head rank0 → ssh 停删 worker rank1 → 停删 vision（所在主机）→ 保留单步错误信息返回 Err（不 emit `model-started`）。
+13. 启动运行态已在拉起容器前发布（`running_model_id` / `running_container` = rank0 容器名 / `running_port` = PORT / `running_engine = "tensorfold"`）；就绪/冒烟后取消复核 → 递增 model generation 并启动日志转发任务（rank0 本地、rank1 SSH、vision 各自 `docker logs -f --tail 0` → `model_log`）+ 存活监控任务（rank1 退出或连续 3 次 SSH 探测失败 → 停 rank0/vision、清运行态并记 ERROR、触发停模型流程）；`ctx.emit("model-started", {"model_id", "port"})`。启动全过程按 §4.5 `tensorfold-prepare` `step=6` `run` 上报当前阶段（校验指纹与镜像 → 同步配置与密钥 → 链路探测 → 清残留 → 端口检查 → 发布启动中运行态 → 内存准入/等待内存回落 → 视觉 sidecar → 启动 worker rank1 → 启动 head rank0 → 等待模型加载就绪 → 冒烟测试），成功发 `step=6, phase=done` 后再发 `model-started`；失败由前端清理状态并 toast。
+14. 失败回滚（任一步 Err）：abort 看门狗 + 日志/监控任务 → 停并删 head rank0 → ssh 停删 worker rank1 → 停删 vision（所在主机）→ 清除启动中运行态（`clear_tensorfold_start_state`）→ 保留单步错误信息返回 Err（不 emit `model-started`）。启动期间 `stop_model` 取消同样走本回滚。
 
 ### 5.4 停止 / 清理
 
-- `stop_model`：沿用现有 `begin_stop` / `StopGuard` / `model-stopped` 流程；停本地 rank0 容器 + `stop_remote_containers` 停 worker rank1 + `cleanup_tensorfold_sidecars`（rm vision 本地与 worker、abort 看门狗、清 `tensorfold_busy`、清 join 句柄）。
+- `stop_model`：沿用现有 `begin_stop` / `StopGuard` / `model-stopped` 流程。TensorFold：先本地 `docker stop/rm` rank0（整体 20s 限时），随后用 `docker container inspect` 复核容器已移除（超时/失败不能假装已停；未确认移除 → Err 保留运行态、不动 worker/sidecar，可重试或手动 `docker rm -f`）；确认移除后再 `stop_remote_containers` 停 worker rank1 + `cleanup_tensorfold_sidecars`（rm vision 本地与 worker、abort 看门狗、清 `tensorfold_busy`、清 join 句柄）。启动期间运行态已发布，`stop_model` 可用于取消启动（启动流程检测到取消后回滚并返回 Err「启动已取消（收到停止请求）」）。其它多机引擎保持原顺序（先远端后本地）。
 - `cleanup_processes`（SIGINT/SIGTERM）：沿用现有按 `-rank-0` 停各节点 rank；若 `base.starts_with("adm-tensorfold-")` 追加本机 + worker `docker rm -f adm-tensorfold-<model_id>-vision`。
 - 日志落盘统一由 `model_log` 保证，无需额外 gz 归档。
 
@@ -437,15 +438,16 @@ spawn tokio 任务（句柄 `AbortHandle` 存 `AppState.tensorfold_watchdog`）�
 | 非 Linux / 非 `dgx-spark-128G` | 立即 Err，不创建容器 / 文件 |
 | `multi_node_args` 未启用或节点数 ≠ 2 / `nodes[0]` 非 self | Err「请在设置页配置 2 台 DGX Spark（可用 DGX 直连一键部署）」 |
 | `tensorfold_busy` 占用 | prepare / start / download_model 返回冲突错误「双机准备进行中，请稍候」 |
-| 模型运行中调 prepare | Err「请先停止当前模型再准备」 |
+| 模型运行中 / 启动中（`start_in_progress`）调 prepare | 运行中 Err「请先停止当前模型再准备」；启动中 Err「模型正在启动中，请稍候再准备」（获 `tensorfold_busy` 后复核，避免与 `start_model` 入口瞬时检查交错） |
 | 清单找不到模型条目 / `vllm_env` 非法（未知 KEY、冲突、越界） | Err（信息含 KEY 与约束），不执行任何步骤 |
-| `prepared` 指纹不匹配 | `start` Err「启动前准备未完成（prepared 指纹未就绪或不匹配），请重新点击「启动」自动准备」（卡片「启动」自动准备已覆盖，正常不出现） |
+| `prepared` 指纹不匹配 | `start` Err「启动前准备未完成（prepared 指纹未就绪或不匹配），请重新点击「启动」自动准备」（卡片「启动」自动准备已覆盖，正常不出现）；内嵌参考树（ref-bundle）升级 → `assets.ready=false` 且指纹含 `bundle` 哈希失真，自动 prepare 会清旧派生资产并重生成 |
 | 镜像/权重/Engram/资产缺失 | prepare 对应步骤 Err，给出可操作提示（见 §5.2），已通过步骤保留 |
 | 内存准入不足 | start Err（提示停其它容器 / `POOL_TOKENS` / `VISION_ON_WORKER`），无残留容器 |
-| rank1 / rank0 启动失败或早退 / 就绪超时 | 全量回滚（两 rank + vision + 看门狗），Err 含容器日志尾部（≤50 行） |
+| 启动/准备/存活探测连续 3 次 SSH 或 docker 失败 | 启动/视觉/就绪/存活等待立即 Err 或触发停模型并清理（含具体 SSH/docker 错误），不再空等 2400s 误报超时；内存查询 SSH 失败直接报 SSH 错误不折算 0 GiB |
+| rank1 / rank0 启动失败或早退 / 就绪超时 | 全量回滚（两 rank + vision + 看门狗 + 运行态），Err 含两侧容器日志尾部（≤50 行；rank1 退出同时带 head 日志）；连续 3 次探测失败立即报错 |
 | vision sidecar 启动失败 | 回滚已启动资源，Err 含 sidecar 日志尾部 |
 | 冒烟失败 | WARN 日志 + `model-log`，不回滚（D9） |
-| 停模型 / 进程退出 | 停两 rank + vision + 看门狗，emit `model-stopped` |
+| 停模型 / 进程退出 | 停两 rank + vision + 看门狗，emit `model-stopped`；启动期间运行态已发布，`stop_model` 可取消启动并回滚，SIGINT/SIGTERM `cleanup_processes` 同样可清理；容器停止未确认（docker 无响应/仍存在）→ Err 保留运行态不 emit stopped |
 | 链路探测失败（无路由 / 无入选网卡 / 无 RoCEv2 GID / worker 不可达） | `start` Err（提示检查 CX7 线 / 光口 IP / `FABRIC_PEER`）；`setup_status.link.ok=false`，`detail` 含原因 |
 | 第二轨不可达（`dual_rail=true` 但 ping 失败 / 两侧轨数不等 / 未找到 twin） | 仅 WARN（`link.detail` + `model-log`），降级单轨继续启动，`link.ok=true`，`headRails`/`workerRails` 长度 1 |
 | `dgx_deploy_run` 双轨配置非法（第二轨 IP 为空 / 非法 IPv4 / 与主轨同网段 / 两 IP 不同网段 / 两 IP 相同） | 步骤 1 前 Err（含字段与约束），不写任何文件 |
@@ -491,3 +493,6 @@ spawn tokio 任务（句柄 `AbortHandle` 存 `AppState.tensorfold_watchdog`）�
 | 2026-12-17 | **Engram 下载改走 ModelScope 国内镜像**：`pages/model_list.rs` 新增 `modelscope_fetch_repo_to`（`/models/<repo>/resolve/<rev>/<file>` + `download_with_resume` 断点续传 + `download-progress` 进度事件）；`prepare_step3_engram` 优先 ModelScope（`master`），失败 WARN 回退 hfd/hf-mirror；源缓存自愈改为识别 `.part` 续传、清理旧 `.aria2` / 超预期 `.part`；D4、§3.1、§5.2 步骤 3 与 `web-cli.md` / `AGENTS.md` 同步 |
 | 2026-12-17 | **参考树改为二进制内嵌（不走下载）**：新增 `scripts/docker/dsv41-tensorfold/ref-bundle/`（832 文件 ≈10 MB：TensorFold `c464617` 源码 + recipe `391d677` 三个补丁后的结果 + recipe `engine/zig/tools/zig` 完整脚本树（含 `dsv41_triton` / `dsv41_m1_capture.py` / `triton_aot_manifest.py` 等），全部 LF + `SHA256SUMS`）；`pages/tensorfold_ref_bundle.rs` 以 `include_bytes!` 表（`REF_BUNDLE_FILES`）编进二进制；`pages/tensorfold.rs` 删除 `ensure_tf_ref_tree` / `ensure_tools_ref_tree` 与 git 拉取/代理/加速源逻辑，改由 `materialize_ref_bundle` 解压落地 `<data>/tensorfold/refs/{tf-c4646171,tools-c2ff5c72}` 并逐文件校验；§3.2 / §5.2 步骤 4 同步，`proxy.rs` 移除已无调用方的 `apply_subprocess_proxy` |
 | 2026-12-17 | **修复 `aot-needs` 报 `NoKernel`**：上一版内嵌 `tools/` 仅带 `triton_fill.py` / `dsv41_rope_tables.py` / `dsv41_triton_options.json`，缺 `dsv41_triton/dsv41_zig_triton`（`_stream_rb2` / `_scores_b` / `_dtopk_b` 等 Zig 引擎自研 Triton kernel）导致 `sigs.json` 不含这些 kernel、`tf-dsv41-assets aot-needs` 首轮即 `NoKernel`；现改为内嵌 recipe `engine/zig/tools/zig` 完整目录（168 文件，同时补齐 `compile` 阶段依赖 `dsv41_m1_capture.py` / `triton_aot_manifest.py` / `dsv41_m5_kv.py`），重新生成 `SHA256SUMS` 与 `REF_BUNDLE_FILES`；`refs/bundle.stamp` 与 `assets-*/ref-bundle.stamp` 版本戳在 bundle 升级后自动重落参考树并清除旧派生资产（`sigs.json` / `rope.bin` / `needs-r*.json` / `aot/`），避免复用旧 `sigs.json` |
+| 2026-12-17 | **修复 worker 运行时资产同步后校验恒失败**：`assets_remote_match` 原先把 `stat -Lc %s <path>` 拼进 `echo stat …`，实际只回显命令文本、解析不到数字恒判不一致；改为本地校验 4 个必需产物非空后，远端用 `find -type f -printf '%s\n' \| awk` 统计整个 assets 目录的文件数与总字节并与本地 `dir_stats` 比较（配合 `rsync -a --delete` 确认无缺漏） |
+| 2026-12-18 | **启动/停止链路隐患修复**：启动态在清残留/端口检查后、拉起容器前发布到 `running_*`（启动期间 `stop_model` 可取消、SIGINT/SIGTERM `cleanup_processes` 可清理容器；失败/取消回滚后 `clear_tensorfold_start_state` 清态）；清残留提前到端口检查前；内存/视觉/就绪/存活 SSH 或 docker 探测连续 3 次失败即报错（不再空等 2400s / 误报内存 0 GiB）；冒烟前复核取消；就绪等待 rank1 退出同时附 head 日志；`tensorfold_prepare` 检查并复核 `start_in_progress`；`stop_model` 对 TensorFold 改为先停本机 rank0 并用 `docker container inspect` 复核移除，未确认则保留运行态返回 Err，确认后再停 worker rank1 / 清 sidecar |
+| 2026-12-18 | **准备状态/指纹补齐 ref-bundle 戳**：`assets_local_ok` / `tensorfold_setup_status.assets.ready` / `skip4` 要求 `assets-*/ref-bundle.stamp` == 当前内嵌清单哈希，`prepared_fingerprint` 追加 `bundle=<ref_bundle_manifest_hash()>`；内嵌参考树升级后旧资产/旧指纹自动失效并重新生成，避免复用缺 kernel 的旧 `sigs.json`/AOT。前端 `tfNeedsPrepare` 的 Engram 就绪改为仅 `packedR0 && packedR1`（源缓存在打包后已删除），避免每次启动重复执行 `tensorfold_prepare`；§4.4/§4.6/§5.2/§5.3/§5.4/§6 同步 |

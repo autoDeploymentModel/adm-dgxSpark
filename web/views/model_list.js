@@ -140,6 +140,48 @@ const template = `
     transition: width 0.3s ease;
   }
 
+  .card-start-status {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 8px 10px;
+    border-radius: 6px;
+    background: var(--c-bg-deep, rgba(255, 255, 255, 0.04));
+    border: 1px solid var(--c-border-soft);
+    min-width: 0;
+  }
+
+  .start-status-line {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .start-status-title {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--c-text-hi);
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .start-status-pct {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--c-accent);
+    flex-shrink: 0;
+  }
+
+  .start-status-detail {
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--c-text-2);
+    word-break: break-word;
+  }
+
   .grid-message {
     grid-column: 1 / -1;
     text-align: center;
@@ -604,6 +646,7 @@ function renderModelTable() {
     const isRunning = st.runningModelId === model.model_id;
     const isStarting = st.startingModelId === model.model_id;
     const isTf = String(model.engine || "").toLowerCase() === "tensorfold";
+    const tfView = (isStarting && isTf && st.startViews) ? (st.startViews[model.model_id] || null) : null;
 
     const card = document.createElement("div");
     card.className = "model-card" + (isRunning ? " card-running" : (!available ? " card-unavailable" : ""));
@@ -651,11 +694,13 @@ function renderModelTable() {
       // 启动中：优先显示阶段状态文本（TensorFold 自动准备/启动进度），其次拉取镜像进度
       var pullPct = st.pullProgress && st.pullProgress[model.model_id];
       var startStatus = st.startStatusText && st.startStatusText[model.model_id];
-      var startBtnText = startStatus
-        ? startStatus
-        : ((pullPct !== undefined && pullPct > 0)
-          ? _t("拉取镜像 ") + pullPct + "%"
-          : _t("启动中..."));
+      var startBtnText = tfView
+        ? tfViewButtonText(tfView, startStatus || _t("启动中..."))
+        : (startStatus
+          ? startStatus
+          : ((pullPct !== undefined && pullPct > 0)
+            ? _t("拉取镜像 ") + pullPct + "%"
+            : _t("启动中...")));
       actionsHtml = '<button class="btn btn-start" disabled id="start-' + safeModelId + '" data-pull-pct="' + (pullPct || 0) + '">' + escapeHtml(startBtnText) + '</button>';
     } else if (downloaded && available) {
       actionsHtml = '<button class="btn btn-start" data-start-btn="' + safeModelId + '" id="start-' + safeModelId + '">' + _t("启动") + '</button>';
@@ -674,9 +719,15 @@ function renderModelTable() {
     if (model.support_images) features.push('<span class="feature-badge feature-supported">' + _t("图片识别") + '</span>');
     if (model.support_video) features.push('<span class="feature-badge feature-supported">' + _t("音视频生成") + '</span>');
     const featuresHtml = features.length > 0 ? '<div class="card-features">' + features.join('') + '</div>' : '';
+    const startStatusBlockHtml = (isStarting && isTf)
+      ? '<div class="card-start-status" data-start-status="' + safeModelId + '">' + tfViewStatusBlockHtml(tfView) + '</div>'
+      : '';
 
-    const progressVisible = downloadingProgress !== undefined;
-    const progressValue = downloadingProgress !== undefined ? downloadingProgress : 0;
+    const tfPct = (tfView && tfView.percent !== null && tfView.percent !== undefined) ? Number(tfView.percent) : null;
+    const progressVisible = (isStarting && isTf) ? (tfPct !== null) : (downloadingProgress !== undefined);
+    const progressValue = (isStarting && isTf)
+      ? (tfPct !== null ? tfPct : 0)
+      : (downloadingProgress !== undefined ? downloadingProgress : 0);
 
     const engineLower = String(model.engine || "").toLowerCase();
     const engineLabel = engineLower === "sglang" ? ' · SGLang' : (engineLower === "tensorfold" ? ' · TensorFold' : '');
@@ -684,6 +735,7 @@ function renderModelTable() {
       '<div class="card-header"><span class="model-name" title="' + safeModelId + '">' + escapeHtml(model.model_id) + '</span>' + statusHtml + '</div>' +
       '<div class="card-meta">' + escapeHtml(model.model_type || '-') + ' · ' + escapeHtml(model.model_size) + engineLabel + '</div>' +
       featuresHtml +
+      startStatusBlockHtml +
       '<div class="card-actions">' + downloadBtnHtml + actionsHtml + '</div>' +
       '<div class="card-progress" data-progress-wrap="' + safeModelId + '" style="display:' + (progressVisible ? 'block' : 'none') + ';">' +
         '<div class="card-progress-fill" data-progress-bar="' + safeModelId + '" style="width:' + progressValue + '%;"></div>' +
@@ -919,21 +971,19 @@ async function handleStart(btn) {
       }
       tfFlowStarted = true;
       S().startingModelId = modelId;
-      tfSetStartStatus(modelId, _t("检测准备状态..."));
+      tfResetView(modelId, { step: null, phase: "checking", detail: "" });
       renderModelTable();
       const tfSt = await refreshTensorfoldStatus(modelId);
       if (!tfSt || tfNeedsPrepare(tfSt)) {
         tfPrepareModelId = modelId;
-        tfPrepareStep = -1;
-        tfSetStartStatus(modelId, _t("准备中..."));
+        tfUpdateView(modelId, { step: 0, phase: "start", detail: _t("检查准备项") });
         try {
           await invoke()("tensorfold_prepare", { modelId: modelId });
         } finally {
           tfPrepareModelId = null;
-          tfPrepareStep = -1;
         }
       }
-      tfSetStartStatus(modelId, _t("启动中..."));
+      tfUpdateView(modelId, { step: 6, phase: "start", detail: _t("检查启动配置") });
     } else if (btn) {
       btn.disabled = true;
       btn.textContent = _t("启动中...");
@@ -984,6 +1034,7 @@ async function handleStart(btn) {
     console.error("[model_list] 启动失败:", e);
     S().startingModelId = null;
     tfPrepareModelId = null;
+    if (isTensorfold) tfClearView(modelId);
     var errMsg = String(e);
     try { invoke()("write_app_log", { level: "ERROR", tag: "MODEL", message: "[启动失败] " + errMsg }); } catch (_) {}
     if (errMsg.indexOf("DOCKER_PERMISSION_DENIED") !== -1) {
@@ -994,12 +1045,11 @@ async function handleStart(btn) {
     renderModelTable();
   } finally {
     tfPrepareModelId = null;
-    tfPrepareStep = -1;
     startBusy = false;
     if (tfFlowStarted) {
-      // 清理自动准备期间的瞬时状态（按钮文本 / Engram 下载进度条）；启动成功由 model-started 接管
+      // 清理自动准备期间的瞬时状态（按钮文本 / 进度条）；启动成功由 model-started 接管
       if (S().downloadingModels) delete S().downloadingModels[modelId];
-      tfSetStartStatus(modelId, "");
+      tfClearView(modelId);
       renderModelTable();
     }
   }
@@ -1074,12 +1124,11 @@ function formatSpeed(bps) {
   return s + units[u];
 }
 
-// ===== TensorFold 双机自动准备（状态显示在卡片「启动」按钮上） =====
+// ===== TensorFold 双机自动准备/启动进度（卡片状态块 + 「启动」按钮） =====
 // 启动时未完成的准备步骤（镜像同步 / 主权重同步 / Engram / 资产 / 指纹）直接执行
 // tensorfold_prepare（幂等跳过已完成项），不弹窗；下方记录正在准备中的 model_id（用于路由无 model_id 的进度事件）
 let tfPrepareModelId = null;
-// 当前正在执行中的准备步骤（0..=5；用于下载完成后继续显示步骤文案）
-let tfPrepareStep = -1;
+let tfTickTimer = null;
 
 function tfFindModel(modelId) {
   return (S().modelList || []).find(function(m) { return m.model_id === modelId; }) || null;
@@ -1105,28 +1154,236 @@ function tfNeedsPrepare(status) {
   const w = s.weights || {};
   if (!(w.localReady && w.workerReady)) return true;
   const e = s.engram || {};
-  if (!(e.srcReady && e.packedR0 && e.packedR1)) return true;
+  // Engram 源缓存打包完成后会被删除（源文件不再需要），就绪只需两 rank 打包产物齐全
+  if (!(e.packedR0 && e.packedR1)) return true;
   const a = s.assets || {};
   if (!a.ready) return true;
   const p = s.prepared || {};
   return !p.ready;
 }
 
-// 准备步骤序号 → 文案（对应后端 tensorfold-prepare 事件的 step 0..=5）
+// 准备步骤序号 → 文案（对应后端 tensorfold-prepare 事件的 step 0..=5；6 为启动阶段）
 function tfStepName(step) {
   const names = ["预检", "镜像", "主权重", "Engram", "资产", "就绪"];
   const i = Number(step);
   return (i >= 0 && i < names.length) ? _t(names[i]) : "";
 }
 
-// 更新「启动」按钮阶段文本（存 S().startStatusText：重渲染 / 切页回来不丢）
-function tfSetStartStatus(modelId, text) {
+// 当前活跃的 TensorFold 启动 model_id：准备阶段走 tfPrepareModelId，启动阶段走 startingModelId
+function tfActiveModelId() {
+  if (tfPrepareModelId) return tfPrepareModelId;
   const st = S();
-  if (!st.startStatusText) st.startStatusText = {};
-  if (text) st.startStatusText[modelId] = text;
-  else delete st.startStatusText[modelId];
+  const id = st.startingModelId;
+  if (!id) return null;
+  const m = tfFindModel(id);
+  return (m && String(m.engine || "").toLowerCase() === "tensorfold") ? id : null;
+}
+
+function tfFmtDur(secs) {
+  secs = Math.max(0, Math.round(Number(secs) || 0));
+  if (secs < 60) return secs + " " + _t("秒");
+  if (secs < 3600) return Math.floor(secs / 60) + " " + _t("分") + " " + (secs % 60) + " " + _t("秒");
+  return Math.floor(secs / 3600) + " " + _t("小时") + " " + Math.floor((secs % 3600) / 60) + " " + _t("分");
+}
+
+function tfViewTitle(view) {
+  if (!view) return "";
+  if (view.phase === "error") return _t("准备失败");
+  if (view.phase === "checking") return _t("检测准备状态");
+  if (view.step === 6) return _t("启动中");
+  if (view.step !== null && view.step !== undefined) {
+    const name = tfStepName(view.step);
+    if (name) return _t("准备 ") + name;
+  }
+  return "";
+}
+
+function tfViewButtonText(view, fallback) {
+  if (!view) return fallback || _t("启动中...");
+  if (view.phase === "error") return _t("准备失败");
+  if (view.phase === "checking") return _t("检测准备状态...");
+  const title = tfViewTitle(view);
+  if (view.step === 6) {
+    const elapsed = Math.max(0, Math.floor((Date.now() - (view.activityStartedAt || Date.now())) / 1000));
+    return (title || _t("启动中")) + (elapsed >= 1 ? " " + tfFmtDur(elapsed) : "");
+  }
+  if (!title) return fallback || _t("启动中...");
+  const pct = (view.percent !== null && view.percent !== undefined) ? " " + Math.round(view.percent) + "%" : "";
+  return title + pct;
+}
+
+function tfViewStatusBlockHtml(view) {
+  if (!view) return "";
+  const title = tfViewTitle(view) || _t("启动中");
+  const pct = (view.step !== 6 && view.percent !== null && view.percent !== undefined)
+    ? Math.round(view.percent) + "%"
+    : "";
+  const parts = [];
+  if (view.phase === "error") {
+    parts.push(view.detail || _t("准备失败"));
+  } else {
+    if (view.detail) parts.push(view.detail);
+    if (view.speed) parts.push(formatSpeed(view.speed));
+    const now = Date.now();
+    if (view.etaAt && view.step !== 6) {
+      const remain = Math.max(0, Math.round((view.etaAt - now) / 1000));
+      parts.push(remain > 0 ? (_t("预计剩余 ") + tfFmtDur(remain)) : _t("即将完成"));
+    } else if (view.activityStartedAt) {
+      parts.push(_t("已用时 ") + tfFmtDur(Math.floor((now - view.activityStartedAt) / 1000)));
+    }
+  }
+  return '<div class="start-status-line">' +
+      '<span class="start-status-title">' + escapeHtml(title) + '</span>' +
+      (pct ? '<span class="start-status-pct">' + escapeHtml(pct) + '</span>' : '') +
+    '</div>' +
+    (parts.length ? '<div class="start-status-detail">' + escapeHtml(parts.join(" · ")) + '</div>' : '');
+}
+
+// 实时刷新卡片上的启动阶段文本 / 状态块 / 进度条（存 S().startStatusText：重渲染 / 切页回来不丢）
+function tfApplyStartDom(modelId) {
+  const st = S();
+  const view = st.startViews ? st.startViews[modelId] : null;
+  const fallback = st.startStatusText ? st.startStatusText[modelId] : "";
+  const btnText = tfViewButtonText(view, fallback);
+  if (btnText) {
+    if (!st.startStatusText) st.startStatusText = {};
+    st.startStatusText[modelId] = btnText;
+  }
   const btn = document.getElementById("start-" + modelId);
-  if (btn && text) btn.textContent = text;
+  if (btn && btnText) btn.textContent = btnText;
+  const wrap = document.querySelector('[data-start-status="' + modelId + '"]');
+  if (wrap) {
+    if (view) wrap.innerHTML = tfViewStatusBlockHtml(view);
+    else wrap.style.display = "none";
+  }
+  const barWrap = document.querySelector('[data-progress-wrap="' + modelId + '"]');
+  const bar = document.querySelector('[data-progress-bar="' + modelId + '"]');
+  if (view && view.percent !== null && view.percent !== undefined) {
+    if (barWrap) barWrap.style.display = "block";
+    if (bar) bar.style.width = Math.max(0, Math.min(100, Number(view.percent))) + "%";
+  } else {
+    if (barWrap) barWrap.style.display = "none";
+    if (bar) bar.style.width = "0%";
+  }
+}
+
+function tfEnsureView(modelId) {
+  const st = S();
+  if (!st.startViews) st.startViews = {};
+  let v = st.startViews[modelId];
+  if (!v) {
+    v = {
+      step: null,
+      phase: "",
+      detail: "",
+      percent: null,
+      speed: null,
+      etaAt: null,
+      activityStartedAt: Date.now(),
+      samples: [],
+    };
+    st.startViews[modelId] = v;
+  }
+  return v;
+}
+
+// 合并阶段更新：detail / percent / speed / eta_secs 可任意组合；进度变化时按采样速率回退估算 ETA
+function tfUpdateView(modelId, patch) {
+  const v = tfEnsureView(modelId);
+  const now = Date.now();
+  const p = patch || {};
+  const nextStep = (p.step !== undefined && p.step !== null) ? Number(p.step) : v.step;
+  if (nextStep !== v.step) {
+    v.step = nextStep;
+    v.activityStartedAt = now;
+    v.samples = [];
+    v.percent = null;
+    v.speed = null;
+    v.etaAt = null;
+    v.detail = "";
+  }
+  if (p.phase !== undefined) {
+    v.phase = String(p.phase || "");
+    if (v.phase === "start") {
+      v.activityStartedAt = now;
+      v.samples = [];
+      v.percent = null;
+      v.speed = null;
+      v.etaAt = null;
+      v.detail = "";
+    }
+  }
+  if (p.detail !== undefined) {
+    const nd = String(p.detail || "");
+    if (nd && nd !== v.detail) v.activityStartedAt = now;
+    v.detail = nd;
+  }
+  if (p.speed !== undefined) {
+    v.speed = (p.speed !== null && Number(p.speed) > 0) ? Number(p.speed) : null;
+  }
+  const hasBackendEta = p.eta_secs !== undefined && p.eta_secs !== null && isFinite(Number(p.eta_secs));
+  if (hasBackendEta && Number(p.eta_secs) > 0) {
+    v.etaAt = now + Number(p.eta_secs) * 1000;
+  }
+  if (p.percent !== undefined && p.percent !== null && isFinite(Number(p.percent))) {
+    const pct = Math.max(0, Math.min(100, Number(p.percent)));
+    const prev = v.percent;
+    if (prev !== null && pct < prev - 0.5) {
+      // 进度回退（重试 / 切换到下一文件）：重置采样，旧 ETA 作废
+      v.samples = [];
+      if (!hasBackendEta) v.etaAt = null;
+    }
+    v.percent = pct;
+    const lastSample = v.samples[v.samples.length - 1];
+    if (!lastSample || pct !== lastSample.pct) v.samples.push({ t: now, pct: pct });
+    while (v.samples.length > 1 && now - v.samples[0].t > 30000) v.samples.shift();
+    if (!hasBackendEta && v.samples.length >= 2 && pct < 100) {
+      const first = v.samples[0];
+      const dt = (now - first.t) / 1000;
+      const dp = pct - first.pct;
+      if (dt >= 2 && dp > 0.2) {
+        const remain = (100 - pct) / (dp / dt);
+        if (remain > 0 && remain < 7 * 24 * 3600) v.etaAt = now + remain * 1000;
+      }
+    }
+    if (pct >= 100) v.etaAt = null;
+  }
+  v.updatedAt = now;
+  tfApplyStartDom(modelId);
+  return v;
+}
+
+function tfResetView(modelId, init) {
+  const st = S();
+  if (!st.startViews) st.startViews = {};
+  st.startViews[modelId] = {
+    step: null,
+    phase: "",
+    detail: "",
+    percent: null,
+    speed: null,
+    etaAt: null,
+    activityStartedAt: Date.now(),
+    samples: [],
+  };
+  if (init) tfUpdateView(modelId, init);
+  else tfApplyStartDom(modelId);
+}
+
+function tfClearView(modelId) {
+  const st = S();
+  if (st.startViews) delete st.startViews[modelId];
+  if (st.startStatusText) delete st.startStatusText[modelId];
+}
+
+// 每秒刷新进行中卡片的已用时 / 预计剩余倒计时
+function tfTickActive() {
+  const st = S();
+  const id = st.startingModelId;
+  if (!id) return;
+  const view = st.startViews && st.startViews[id];
+  if (!view) return;
+  tfApplyStartDom(id);
 }
 
 
@@ -1143,12 +1400,18 @@ async function handleTauriEvent(type, payload) {
         btn.textContent = _t("停止下载") + " " + progress + "%" + speedText;
       }
       updateProgressBar(model_id, progress);
-      if (tfPrepareModelId && model_id === tfPrepareModelId) {
-        if (progress >= 100 && tfPrepareStep >= 0) {
-          tfSetStartStatus(model_id, _t("准备 ") + tfStepName(tfPrepareStep) + "...");
-        } else {
-          tfSetStartStatus(model_id, _t("下载") + " " + progress + "%" + ((payload && payload.speed) ? " · " + formatSpeed(payload.speed) : ""));
-        }
+      const activeId = tfActiveModelId();
+      if (activeId && model_id === activeId) {
+        const v = (S().startViews || {})[model_id] || null;
+        const file = payload && payload.file ? String(payload.file) : "";
+        tfUpdateView(model_id, {
+          step: (v && v.step !== null && v.step !== undefined) ? v.step : 3,
+          phase: "run",
+          detail: file ? (_t("下载") + " " + file) : _t("下载 Engram 源文件"),
+          percent: progress,
+          speed: payload && payload.speed ? Number(payload.speed) : null,
+          eta_secs: payload && payload.eta_secs !== undefined ? payload.eta_secs : undefined,
+        });
       }
       break;
     }
@@ -1191,33 +1454,56 @@ async function handleTauriEvent(type, payload) {
       break;
     }
     case "image-push-progress": {
-      if (tfPrepareModelId) {
+      const activeId = tfActiveModelId();
+      if (activeId) {
         const pct = Number(payload && payload.percent !== undefined ? payload.percent : 0);
-        tfSetStartStatus(tfPrepareModelId, _t("同步镜像") + " " + pct + "%");
+        const ip = payload && payload.ip ? String(payload.ip) : "";
+        const detail = payload && payload.detail ? String(payload.detail) : "";
+        tfUpdateView(activeId, {
+          step: 1,
+          phase: "run",
+          detail: _t("同步镜像到 worker") + (ip ? " " + ip : "") + (detail ? " · " + detail : ""),
+          percent: pct,
+        });
       }
       break;
     }
     case "model-sync-progress": {
-      if (tfPrepareModelId) {
-        const detail = String((payload && payload.detail) || "");
-        if (detail) tfSetStartStatus(tfPrepareModelId, detail);
-        else tfSetStartStatus(tfPrepareModelId, _t("同步") + " " + Number((payload && payload.percent) || 0) + "%");
+      const activeId = tfActiveModelId();
+      if (activeId) {
+        const pct = Number(payload && payload.percent !== undefined ? payload.percent : 0);
+        const detail = payload && payload.detail ? String(payload.detail) : "";
+        const v = (S().startViews || {})[activeId] || null;
+        tfUpdateView(activeId, {
+          step: (v && v.step !== null && v.step !== undefined) ? v.step : 2,
+          phase: "run",
+          detail: detail || _t("同步模型"),
+          percent: pct,
+        });
       }
       break;
     }
     case "tensorfold-prepare": {
-      if (tfPrepareModelId && model_id === tfPrepareModelId) {
+      const activeId = tfActiveModelId();
+      if (activeId && model_id === activeId) {
         const stepNo = Number(payload.step);
         const phase = String(payload.phase || "");
         const detail = String(payload.detail || "");
         if (phase === "error") {
-          tfSetStartStatus(model_id, _t("准备失败"));
-        } else if (phase === "start" || phase === "run") {
-          tfPrepareStep = stepNo;
-          const name = tfStepName(stepNo) || detail;
-          let text = name ? (_t("准备 ") + name + "...") : _t("准备中...");
-          if (payload.percent !== undefined && payload.percent !== null) text += " " + payload.percent + "%";
-          tfSetStartStatus(model_id, text);
+          tfUpdateView(model_id, { step: stepNo, phase: "error", detail: detail || _t("准备失败") });
+        } else if (phase === "run") {
+          tfUpdateView(model_id, {
+            step: stepNo,
+            phase: "run",
+            detail: detail,
+            percent: payload.percent,
+            speed: payload.speed,
+            eta_secs: payload.eta_secs,
+          });
+        } else if (phase === "start") {
+          tfUpdateView(model_id, { step: stepNo, phase: "start", detail: stepNo === 6 ? detail : "" });
+        } else {
+          tfUpdateView(model_id, { step: stepNo, phase: phase });
         }
       }
       break;
@@ -1248,6 +1534,7 @@ async function handleTauriEvent(type, payload) {
         if (m && String(m.engine || "").toLowerCase() === "tensorfold") {
           await refreshTensorfoldStatus(model_id);
         }
+        tfClearView(model_id);
       }
       renderModelTable();
       break;
@@ -1270,6 +1557,7 @@ async function init() {
   st.modelList = st.modelList || [];
   if (!st.tensorfoldStatus) st.tensorfoldStatus = {};
   if (!st.startStatusText) st.startStatusText = {};
+  if (!st.startViews) st.startViews = {};
 
   // 切页回来/已有缓存清单时立即渲染，不等任何 RPC
   if (st.modelList.length > 0) {
@@ -1376,7 +1664,10 @@ export default {
   S().startingModelId = S().startingModelId || null;
   S().tensorfoldStatus = S().tensorfoldStatus || {};
   S().startStatusText = S().startStatusText || {};
+  S().startViews = S().startViews || {};
   startBusy = false;
+  if (tfTickTimer) clearInterval(tfTickTimer);
+  tfTickTimer = setInterval(tfTickActive, 1000);
 
     // 禁用页面右键（屏蔽浏览器默认菜单，删除弹窗在根容器内一并覆盖）
     var listRoot = document.getElementById("model-list-root");
@@ -1397,5 +1688,9 @@ export default {
   },
   unmount() {
     console.log("[model_list] unmount()");
+    if (tfTickTimer) {
+      clearInterval(tfTickTimer);
+      tfTickTimer = null;
+    }
   }
 };

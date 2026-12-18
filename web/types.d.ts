@@ -55,6 +55,18 @@ declare global {
       pullProgress: Record<string, number>;
       /** 启动流程当前阶段文本（model_id → 文本；TensorFold 自动准备/启动时显示在「启动」按钮上） */
       startStatusText?: Record<string, string>;
+      /** TensorFold 准备/启动实时视图（model_id → 阶段/动作/百分比/ETA 等，用于卡片状态块与倒计时刷新） */
+      startViews?: Record<string, {
+        step: number | null;
+        phase: string;
+        detail: string;
+        percent: number | null;
+        speed: number | null;
+        etaAt: number | null;
+        activityStartedAt: number;
+        samples: Array<{ t: number; pct: number }>;
+        updatedAt?: number;
+      }>;
       localModels: any[];
       partFiles: Record<string, any>;
       downloadingModels: Record<string, any>;

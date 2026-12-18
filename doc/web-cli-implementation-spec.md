@@ -164,7 +164,7 @@ data: {"modelId":"m","percent":42,"speed":1048576}
 
 | 事件 | payload 键 |
 |---|---|
-| `download-progress` | `model_id`、`progress`、`speed`（可选）、`file`/`type` |
+| `download-progress` | `model_id`、`progress`、`speed`（可选）、`file`/`type`、`eta_secs`（可选，ModelScope 下载路径提供预计剩余秒数） |
 | `download-complete` | `model_id`、`type`、`all`（可选） |
 | `download-cancelled` | `model_id`、`type` |
 | `model-pull-progress` | `model_id`、`image`、`progress` |
@@ -173,7 +173,7 @@ data: {"modelId":"m","percent":42,"speed":1048576}
 | `image-push-progress` | `ip`、`phase`、`percent`、`detail` |
 | `model-sync-progress` | `ip`、`phase`、`percent`、`detail` |
 | `dgx-zero-deploy` | `step`、`phase`、`detail` |
-| `tensorfold-prepare` | `model_id`、`step`（0..=5）、`phase`（start/skip/run/done/error）、`detail`、`percent`（可选） |
+| `tensorfold-prepare` | `model_id`、`step`（0..=5 准备步骤；6 启动阶段）、`phase`（start/skip/run/done/error）、`detail`（`run` 时为当前具体动作）、`percent`（可选）、`eta_secs`（可选，预计剩余秒数） |
 | `sudo-permission-fixed` | `group`、`verified`、`needLogout` |
 | `model-log` | `model_id`、`line`、`source` |
 
@@ -312,7 +312,7 @@ pub async fn download_model(ctx: &Ctx, args: DownloadModelArgs) -> Result<(), Ap
 | `comfyui_setup_status` | `modelId`、`image`、`modelFiles: Vec<String>` |
 | `pull_comfyui_image` | `modelId`、`image` |
 | `tensorfold_setup_status` | `modelId` → `TensorfoldSetupStatus`（camelCase，定义见 `doc/deepseek-v41-flash-1214-dual-node-deploy-plan.md` §4.4.1） |
-| `tensorfold_prepare` | `modelId` → 执行幂等准备流水线 0..=5（镜像/主权重/Engram/资产/指纹），长任务（卡片「启动」检测到未完成项时自动调用，阶段/进度显示在「启动」按钮上） |
+| `tensorfold_prepare` | `modelId` → 执行幂等准备流水线 0..=5（镜像/主权重/Engram/资产/指纹），长任务（卡片「启动」检测到未完成项时自动调用）；卡片状态块实时显示当前动作/进度/速度/预计剩余（无 ETA 时显示已用时），并覆盖后续 `start_model` 启动阶段（`step=6`） |
 | `start_test_ui` | `port?: u16`、`modelId?: String`、`vision?: bool` → **返回 `u16`（端口）**，不再返回 URL（见 D4） |
 
 \* `open_log_dir` 改为返回日志目录路径字符串（`Result<String, AppError>`），不再调用 `xdg-open`；`logout_current_user` 从注册表移除（调用返回 501，前端按钮删除）。
