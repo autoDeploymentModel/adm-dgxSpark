@@ -222,12 +222,12 @@ HTTP 400
 ### 2.11 业务规则不可变清单（页面逻辑照搬）
 
 - **引擎分发**：`start_model` 按清单 `engine` → vLLM（`start_vllm_docker`）/ SGLang（`start_sglang_docker`）/ ComfyUI（`start_comfyui_docker`）/ 多机（`start_multi_node`，双引擎）/ TensorFold（`start_tensorfold_dual_node`，双机 TP=2 + 视觉 sidecar，`tensorfold_prepare` 幂等准备）。容器名 `adm-<engine>-<model>[-rank-<R>]`（TensorFold：`adm-tensorfold-<model>-rank-{0,1}`、`-vision`）。
-- **镜像**：仅清单 `engine_image`（优先）/`vllm_image`；拉取只在下载阶段 `finish_model_download`，启动只预检。
+- **镜像**：仅清单 `engine_image`（优先）/`vllm_image`；拉取主要在下载阶段 `finish_model_download`，其它引擎启动只预检（TensorFold 例外：本机缺失时 prepare 步骤 1 / start 自动 `pull_docker_image`，见下条）。
 - **参数权威源**：spark-arena/eugr 定制镜像 → `github.com/eugr/spark-vllm-docker`；官方 vLLM 镜像 → `docs.vllm.ai` + `vllm serve --help`；SGLang → 官方 + `sglang.launch_server --help`（迁移只照抄现有参数构造，不重新发明参数）。
 - **多机硬规则**：no-Ray（`--distributed-executor-backend mp`）；`--nnodes/--node-rank/--master-addr/--master-port/--headless/--tensor-parallel-size` 由后端统一追加；worker 先起、head 后起。
 - **防重/互斥**：`start_in_progress` + StartGuard、`pulling_images`（镜像与权重下载互斥）、`download_cancel`、`tensorfold_busy`、`stop_expected` 与 StopGuard、`model_running/model_generation`；`model-log` 的背压/消费线程语义。
 - **DGX 直连部署**：`dgx_deploy_run` 7 步幂等 + 回滚；**绝不 `netplan apply`**；提权密码只走 stdin、不进 argv，事件 detail 统一 `redact()`；双轨 RoCEv2（`multi_node_args.dual_rail` 默认 true 等）见 `doc/deepseek-v41-flash-1214-dual-node-deploy-plan.md` §4.7/§5.7。
-- **TensorFold 双机**：镜像必须 head 本地构建（`scripts/docker/dsv41-tensorfold/build-image.sh`，默认 `tensorfold-dsv41:dsv41-mul1-tp2-<hash12>`）；`start` 只预检；参数只从清单 `vllm_env` 白名单解析；仅 Linux `dgx-spark-128G` 且需 2 节点；第二轨不可达自动 WARN 降级单轨；Engram 源文件优先 ModelScope 国内镜像直连，失败回退 hf-mirror/hfd；`tensorfold_busy` 与下载/启动互斥；日志走 `model_log`（tag `TENSORFOLD` → `docker/model.runtime`）；完整规格见 `doc/deepseek-v41-flash-1214-dual-node-deploy-plan.md`。
+- **TensorFold 双机**：镜像名由清单 `engine_image` 指定，本机缺失时 prepare 步骤 1 / start 自动调 `pull_docker_image` 从 registry 拉取（仍可用 `scripts/docker/dsv41-tensorfold/build-image.sh` 本地构建并 `--push`），worker 缺失/ident 不一致由 prepare `docker save | ssh docker load` 同步，`image.worker` 校 ident；参数只从清单 `vllm_env` 白名单解析；仅 Linux `dgx-spark-128G` 且需 2 节点；第二轨不可达自动 WARN 降级单轨；Engram 源文件优先 ModelScope 国内镜像直连，失败回退 hf-mirror/hfd；`tensorfold_busy` 与下载/启动互斥；日志走 `model_log`（tag `TENSORFOLD` → `docker/model.runtime`）；完整规格见 `doc/deepseek-v41-flash-1214-dual-node-deploy-plan.md`。
 - **模型清单**：远端 `https://adm.tuduoduo.top/b/model.json`；字段 `model_download_files`（仓库条目 `org/name[/路径或通配]` 或完整 URL，两种不可混用）、`engine`、`engine_image`、`vllm_image`、`vllm_flags`、`vllm_env`、`vllm_extra_mounts`、`engine_command`、`engine_ready_patterns`、`engine_ready_probe`、`engine_ready_path`、`support_video`、`hidden_in_list`；`engine=tensorfold` 只用 `vllm_env`（白名单见专项规格 §4.2）与 `engine_image`，忽略 `vllm_flags`/`vllm_extra_mounts`。
 - **Docker 权限**：`docker_perm` 按 socket 实际属组探测；pkexec 仅在存在图形会话（`DISPLAY` 或 `WAYLAND_DISPLAY`）时尝试，否则返回可复制终端命令；`fix_docker_permission` 文案逐字保留。
 - **启动/停止**：`start_model` 失败写 `MODEL` 错误日志；停止保留 `stop_expected` 等退出监控消费；`delete_local_model` 与运行/下载互斥；下载取消保留 `.part`。
@@ -546,7 +546,7 @@ async def run_exec(
 
 - `download_model`：全局/模型锁（`pulling_images` 互斥）→ 解析 `model_download_files`（两种条目不可混用，规则同 `parse_repo_entry`/`expand_shard_urls`/`glob_match`）→ 代理与镜像策略（`proxy.py::build_download_http`：有代理 → Direct，否则 HfMirrorFirst）→ hfd/aria2c 流程（`ensure_aria2c`/`ensure_hfd_script`/`hfd_run_with_resume`/`hfd_download_one`，ModelScope 直连优先回退 hf-mirror/hfd，分片大小校验）→ 进度轮询与事件（字段照抄 `model_list.rs` emit 点）→ 取消（`asyncio.Event`/flag + 杀进程组 + 保留 `.part` + `cancelled` 499 与事件）→ `finish_model_download` 拉镜像（`engine_image` 优先 / `vllm_image`，`pulling_images`）。
 - `pull_image`：`docker pull` 的 PTY（`script` 可用时）与非 PTY 双路径、`pump_pull_stream` 进度解析、`ensure_image_tag`、`model-pull-progress` 事件。PTY 探测函数（`script_pty_available`/`pull_tty_mode`）Unix/Windows 分支照搬。
-- 启动**只预检镜像存在**（`docker_image_exists` 等价），不得在 `start_model` 里拉镜像。
+- 其它引擎启动**只预检镜像存在**（`docker_image_exists` 等价）；TensorFold 例外：prepare 步骤 1 / start 在本机缺失时按 `engine_image` 调 `pull_docker_image`。
 - `stop_model`：`docker stop`/`kill` 容器或杀运行进程树，设置 `stop_expected`，事件与日志照抄；`delete_local_model` 检查运行/下载状态并互斥。
 
 ### 6.6 日志实现细则

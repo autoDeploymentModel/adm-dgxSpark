@@ -66,7 +66,7 @@ ADM-BE 是面向 **DGX Spark（GB10 / sm_121）** 的本地大模型部署工具
 | **Qwen3.8-Flash-Next** | vLLM（PLE 补丁镜像） | 多模态 | 133 GB | NVFP4 量化 + MTP-3，600K 上下文（`PLE_FORCE_FP8=1` 必需） |
 | **Qwen3.8-Flash-Next-Uncensored** | vLLM（PLE 补丁镜像） | 多模态 | 124 GB | 去对齐版，PLE n-gram 表 FP8 量化，比 RadixArk 版小 47 GiB |
 | **Ling-3.0-flash-VL-fp8** | **SGLang** | 多模态 | 124 GB | 124B 总参 / 5.5B 激活，262K 上下文；**需多机部署（2 节点）** |
-| **DeepSeek-V4.1-Flash-1214** | **TensorFold**（双机 TP=2） | 文本 / 多模态 | ≈198 GB 权重 + ≈189 GB Engram | EXL3 mul1 2.92bpw，1M 上下文 / 4 并发；**需 2 台 DGX Spark 并在 head 本地构建镜像** |
+| **DeepSeek-V4.1-Flash-1214** | **TensorFold**（双机 TP=2） | 文本 / 多模态 | ≈198 GB 权重 + ≈189 GB Engram | EXL3 mul1 2.92bpw，1M 上下文 / 4 并发；**需 2 台 DGX Spark；镜像按清单 `engine_image` 从 registry 拉取（也可用 `build-image.sh` 本地构建并推送）** |
 | **MiniMax-H3-ComfyUI** | **ComfyUI** | 视频生成 | ≈67 GB | NVFP4-AWQ 编码器 + int8 剪枝 DiT（FL2VA / Ref2VA），原生音视频 768p/24fps + 立体声；在「视频生成」页准备与启动，不在模型列表显示 |
 
 对话类模型均支持工具调用与思维链，标注「多模态」的额外支持图像输入。参数随镜像走，不同架构（B12x MLA / NoPE-MLA / qwen3.5-moe 系）的内核与参数**不可跨架构照抄**，具体配方由清单内 `vllm_flags` / `vllm_env` 固定。

@@ -1528,20 +1528,27 @@ async function handleTauriEvent(type, payload) {
       break;
     }
     case "model-pull-progress": {
-      const startBtn = document.getElementById("start-" + model_id);
-      if (startBtn) {
-        const prev = parseInt(startBtn.dataset.pullPct || "-1", 10);
-        if (prev >= 0 && progress < prev) {
-          startBtn.textContent = _t("切换镜像源重试中...");
-        } else if (progress >= 99 && progress < 100) {
-          // 最后一层下载完后的 digest 校验/解压阶段无进度输出，给出说明避免误认为卡死
-          startBtn.textContent = _t("拉取镜像 ") + progress + "%" + _t("（校验/解压中...）");
-        } else {
-          startBtn.textContent = _t("拉取镜像 ") + progress + "%";
+      const activeId = tfActiveModelId();
+      const tfModel = (activeId && model_id === activeId) ? tfFindModel(model_id) : null;
+      if (tfModel && String(tfModel.engine || "").toLowerCase() === "tensorfold") {
+        // TensorFold 准备/启动阶段按清单 engine_image 拉取镜像：步骤 1 进度并入状态视图
+        tfUpdateView(model_id, { step: 1, phase: "run", detail: _t("拉取镜像"), percent: progress });
+      } else {
+        const startBtn = document.getElementById("start-" + model_id);
+        if (startBtn) {
+          const prev = parseInt(startBtn.dataset.pullPct || "-1", 10);
+          if (prev >= 0 && progress < prev) {
+            startBtn.textContent = _t("切换镜像源重试中...");
+          } else if (progress >= 99 && progress < 100) {
+            // 最后一层下载完后的 digest 校验/解压阶段无进度输出，给出说明避免误认为卡死
+            startBtn.textContent = _t("拉取镜像 ") + progress + "%" + _t("（校验/解压中...）");
+          } else {
+            startBtn.textContent = _t("拉取镜像 ") + progress + "%";
+          }
+          // 拉取中禁点（覆盖「下载完成后自动拉镜」阶段：按钮还未被启动流程声明为拉取中）
+          startBtn.disabled = true;
+          startBtn.dataset.pullPct = progress;
         }
-        // 拉取中禁点（覆盖「下载完成后自动拉镜」阶段：按钮还未被启动流程声明为拉取中）
-        startBtn.disabled = true;
-        startBtn.dataset.pullPct = progress;
       }
       updateProgressBar(model_id, progress);
       break;

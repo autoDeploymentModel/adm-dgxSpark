@@ -61,7 +61,7 @@ scripts/docker/     ComfyUI / TensorFold 镜像构建脚本与随仓库静态资
 | 事件 | 关键字段 |
 |---|---|
 | `download-progress` / `download-complete` / `download-cancelled` | `model_id`、`progress`、`speed`（可选） |
-| `model-pull-progress` | `model_id`、`image`、`progress` |
+| `model-pull-progress` | `model_id`、`image`、`progress`（模型下载收尾、ComfyUI 拉镜、TensorFold 准备/启动拉镜） |
 | `model-started` / `model-stopped` | `model_id`、`port` |
 | `image-push-progress` / `model-sync-progress` | `ip`、`phase`、`percent`、`detail` |
 | `dgx-zero-deploy` | `step`、`phase`、`detail` |
@@ -78,7 +78,7 @@ scripts/docker/     ComfyUI / TensorFold 镜像构建脚本与随仓库静态资
 - **启动防重**：`AppState.start_in_progress` + `StartGuard`；镜像与权重下载互斥（`pulling_images`）。
 - **测试页 timings**：代理注入 `stream_options.include_usage`，在 `[DONE]` 前合成 llama.cpp 格式 `timings`（有单测）。
 - **DGX 直连部署**：`dgx_deploy_run` 7 步幂等 + 回滚；**绝不 `netplan apply`**；提权走 stdin 送密码，密码不进 argv；事件 detail 统一 `redact()`。双轨 RoCEv2 扩展详见 `doc/deepseek-v41-flash-1214-dual-node-deploy-plan.md` §4.7/§5.7（`multi_node_args.dual_rail` 默认 `true`、`rail2_ip_a=192.168.178.11`、`rail2_ip_b=192.168.178.12`；`dual_rail=false` 时仅配主轨，旧行为不变）。
-- **TensorFold 双机（DeepSeek-V4.1-Flash-1214）**：镜像必须先在 head 本地构建（`scripts/docker/dsv41-tensorfold/build-image.sh`，默认 `tensorfold-dsv41:dsv41-mul1-tp2-<hash12>`，不依赖 registry），`start` 只预检不拉取；参数从清单 `vllm_env` 解析（设置页「模型启动参数」的 `launch_params.port` / `launch_params.ctx_size` 覆盖清单 `PORT` / `CONTEXT`，不新增页面调参）；运行仅 Linux `dgx-spark-128G` 且需 2 台节点；第二轨不可达自动 WARN 降级单轨；Engram 源文件优先 ModelScope 国内镜像直连下载（失败回退 hf-mirror/hfd）；`tensorfold_busy` 与下载/启动互斥；日志走 `model_log`（tag `TENSORFOLD` 归 `docker` 源 / `model.runtime`）。详细契约见部署规格文档。
+- **TensorFold 双机（DeepSeek-V4.1-Flash-1214）**：镜像名由清单 `engine_image` 唯一指定，本机缺失时 `tensorfold_prepare` 步骤 1 / `start` 自动调 `model_list::pull_docker_image` 从 registry 拉取（进度 `model-pull-progress`；仍可用 `scripts/docker/dsv41-tensorfold/build-image.sh` 本地构建并 `--push`），worker 缺失/ident 不一致由 prepare `docker save | ssh docker load` 同步；参数从清单 `vllm_env` 解析（设置页「模型启动参数」的 `launch_params.port` / `launch_params.ctx_size` 覆盖清单 `PORT` / `CONTEXT`，不新增页面调参）；运行仅 Linux `dgx-spark-128G` 且需 2 台节点；第二轨不可达自动 WARN 降级单轨；Engram 源文件优先 ModelScope 国内镜像直连下载（失败回退 hf-mirror/hfd）；`tensorfold_busy` 与下载/启动互斥；日志走 `model_log`（tag `TENSORFOLD` 归 `docker` 源 / `model.runtime`）。详细契约见部署规格文档。
 - **Docker 权限**：本机与远端统一 `docker_perm` 探测（按 socket 实际属组），pkexec 仅在存在图形会话时尝试，否则返回可复制的终端命令。
 
 ## 模型清单

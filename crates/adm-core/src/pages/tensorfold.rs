@@ -2194,34 +2194,6 @@ async fn ssh_probe_ok(node: &NodeInfo, key: Option<&str>) -> bool {
     }
 }
 
-async fn image_exists_local(image: &str) -> bool {
-    matches!(
-        docker_local(&["image", "inspect", image], Duration::from_secs(15)).await,
-        Ok((true, _, _))
-    )
-}
-
-async fn image_exists_worker(node: &NodeInfo, key: Option<&str>, dk: &str, image: &str) -> bool {
-    let cmd = format!(
-        "{} image inspect {} >/dev/null 2>&1 && echo OK || echo NO",
-        dk,
-        sh_quote(image)
-    );
-    match ssh_run(
-        &node.ip,
-        &node.ssh_user,
-        node.ssh_port,
-        key,
-        &cmd,
-        Duration::from_secs(15),
-    )
-    .await
-    {
-        Ok((_, out, _)) => out.contains("OK"),
-        Err(_) => false,
-    }
-}
-
 async fn image_ident_local(image: &str) -> String {
     match docker_local(
         &["image", "inspect", "-f", IMAGE_IDENT_FMT, image],
@@ -2456,11 +2428,13 @@ pub async fn tensorfold_setup_status(
         _ => false,
     };
 
-    let local_image = image_exists_local(&image).await;
+    let local_ident = image_ident_local(&image).await;
+    let local_image = local_ident != "missing";
+    // worker 镜像就绪 = 存在且 ident 与本机一致（不一致由 prepare 步骤 1 重新同步）
     let worker_image = match (node_opt, worker_ok) {
-        (Some(n), true) => {
+        (Some(n), true) if local_image => {
             let dk = remote_sudo_docker_prefix(n, key, Duration::from_secs(8)).await;
-            image_exists_worker(n, key, &dk, &image).await
+            image_ident_worker(n, key, &dk, &image).await == local_ident
         }
         _ => false,
     };
@@ -3252,6 +3226,29 @@ async fn prepare_step0_preflight(
     }
 }
 
+/// 按远程 model.json 的 `engine_image` 从 registry 拉取镜像：复用 `model_list::pull_docker_image`
+/// （CLI/daemon/GPU 预检、多源回退、空闲超时重试一次、untagged tag 修正、`model-pull-progress` 事件）。
+async fn pull_tensorfold_image(ctx: &Arc<Ctx>, model_id: &str, image: &str) -> Result<(), AppError> {
+    tf_log(
+        ctx,
+        model_id,
+        "INFO",
+        &format!("本机缺少镜像 {}，按清单 engine_image 从 registry 拉取", image),
+    );
+    match crate::pages::model_list::pull_docker_image(ctx, model_id, image).await {
+        Ok(real) => {
+            tf_log(
+                ctx,
+                model_id,
+                "INFO",
+                &format!("镜像 {} 拉取完成", real),
+            );
+            Ok(())
+        }
+        Err(e) => Err(AppError::msg(format!("镜像 {} 拉取失败: {}", image, e))),
+    }
+}
+
 async fn prepare_step1_image(
     ctx: &Arc<Ctx>,
     model_id: &str,
@@ -3260,11 +3257,24 @@ async fn prepare_step1_image(
     image: &str,
     local_ident: &str,
 ) -> Result<(), AppError> {
+    let mut local_ident = local_ident.to_string();
     if local_ident == "missing" {
-        bail!(
-            "镜像 {} 不存在：请先在本机执行 scripts/docker/dsv41-tensorfold/build-image.sh（§3.4）",
-            image
+        emit_prepare_run(
+            ctx,
+            model_id,
+            1,
+            &format!("拉取镜像 {}（清单 engine_image）", image),
+            None,
+            None,
         );
+        pull_tensorfold_image(ctx, model_id, image).await?;
+        local_ident = image_ident_local(image).await;
+        if local_ident == "missing" {
+            bail!(
+                "镜像 {} 拉取后仍不存在：请检查镜像地址 / 网络 / registry 凭证",
+                image
+            );
+        }
     }
     let node = worker_node(mn)?.clone();
     let dk = remote_sudo_docker_prefix(&node, key, Duration::from_secs(15)).await;
@@ -5116,7 +5126,27 @@ async fn start_tensorfold_inner(
         std::fs::create_dir_all(&layout.vision_dir)?;
     }
 
-    // 1. 指纹校验
+    // 1. 镜像：本机缺失时按远程 model.json 的 engine_image 从 registry 拉取
+    // （与 prepare 步骤 1 同一策略；已存在则跳过，不重复 pull）
+    if image_ident_local(&image).await == "missing" {
+        emit_prepare_run(
+            app,
+            model_id,
+            6,
+            &format!("本机缺少镜像，拉取 {}", image),
+            None,
+            None,
+        );
+        pull_tensorfold_image(app, model_id, &image).await?;
+        if image_ident_local(&image).await == "missing" {
+            bail!(
+                "镜像 {} 拉取后仍不存在：请检查镜像地址 / 网络 / registry 凭证",
+                image
+            );
+        }
+    }
+
+    // 2. 指纹校验
     emit_prepare_run(app, model_id, 6, "校验准备指纹与双机镜像", None, None);
     let fp = compute_current_fingerprint(&layout, &params, &mn, model_id, &image).await;
     let saved = std::fs::read_to_string(&layout.prepared_state)
@@ -5126,14 +5156,8 @@ async fn start_tensorfold_inner(
         bail!("启动前准备未完成（prepared 指纹未就绪或不匹配），请重新点击「启动」自动准备");
     }
 
-    // 2. 镜像预检（不拉取）
+    // 3. 镜像预检（worker 必须与 head 一致）
     let local_ident = image_ident_local(&image).await;
-    if local_ident == "missing" {
-        bail!(
-            "镜像 {} 不存在：请先在本机执行 scripts/docker/dsv41-tensorfold/build-image.sh",
-            image
-        );
-    }
     let dk = remote_sudo_docker_prefix(&node, key, Duration::from_secs(15)).await;
     let worker_ident = image_ident_worker(&node, key, &dk, &image).await;
     if worker_ident == "missing" {
@@ -5171,7 +5195,7 @@ async fn start_tensorfold_inner(
     )
     .await;
 
-    // 3. 小文件：seccomp / rank-secret / vision
+    // 4. 小文件：seccomp / rank-secret / vision
     write_local_file(&layout.seccomp_path, SECCOMP_JSON.as_bytes(), 0o600)?;
     ssh_write_file(
         &node,
@@ -5227,7 +5251,7 @@ async fn start_tensorfold_inner(
         }
     }
 
-    // 4. 链路探测（主轨失败 Err；第二轨不可达仅 WARN 降级单轨）
+    // 5. 链路探测（主轨失败 Err；第二轨不可达仅 WARN 降级单轨）
     emit_prepare_run(app, model_id, 6, "探测 RoCE 双轨链路", None, None);
     let link = detect_link(
         app,
@@ -5246,7 +5270,7 @@ async fn start_tensorfold_inner(
     let rank1 = format!("adm-tensorfold-{}-rank-1", model_id);
     let vision_name = format!("adm-tensorfold-{}-vision", model_id);
 
-    // 5. 清残留容器（先于端口检查：上次崩溃/被杀残留的同名容器可能仍占端口）
+    // 6. 清残留容器（先于端口检查：上次崩溃/被杀残留的同名容器可能仍占端口）
     emit_prepare_run(app, model_id, 6, "清理残留容器", None, None);
     let _ = crate::common::utils::platform::docker_cmd_tokio()
         .args(["rm", "-f", &rank0, &rank1, &vision_name])
@@ -5269,7 +5293,7 @@ async fn start_tensorfold_inner(
     )
     .await;
 
-    // 6. 端口检查
+    // 7. 端口检查
     emit_prepare_run(app, model_id, 6, "检查端口占用", None, None);
     if std::net::TcpListener::bind(("0.0.0.0", params.port)).is_err() {
         bail!(
@@ -5318,7 +5342,7 @@ async fn start_tensorfold_inner(
         st.set_model_running(true);
     }
 
-    // 7. 内存准入（两台 MemAvailable ≥ MIN_AVAIL_GIB，每 2s 重试至 120s）
+    // 8. 内存准入（两台 MemAvailable ≥ MIN_AVAIL_GIB，每 2s 重试至 120s）
     emit_prepare_run(app, model_id, 6, "检查两机可用内存", None, None);
     let min_avail = params.min_avail_gib;
     let wait_deadline = std::time::Instant::now() + Duration::from_secs(MIN_AVAIL_WAIT_S);
@@ -5390,11 +5414,11 @@ async fn start_tensorfold_inner(
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
 
-    // 8. 看门狗
+    // 9. 看门狗
     ensure_tensorfold_start_active(app, model_id)?;
     spawn_watchdog(app, model_id, &node, key, &dk, &rank0, &rank1, &params);
 
-    // 9. vision sidecar
+    // 10. vision sidecar
     let vision_bind = if params.vision_on_worker {
         link.worker_addr.clone()
     } else {
@@ -5590,7 +5614,7 @@ async fn start_tensorfold_inner(
         None
     };
 
-    // 10. 先起 rank1（worker），再起 rank0（head）
+    // 11. 先起 rank1（worker），再起 rank0（head）
     let head_envs = build_rank_env(&params, &mn, &link, 0, vision_addr_env.as_deref());
     let worker_envs = build_rank_env(&params, &mn, &link, 1, vision_addr_env.as_deref());
     let worker_model_dir = r_model_dir(&node, model_id);
@@ -5707,7 +5731,7 @@ async fn start_tensorfold_inner(
         ),
     );
 
-    // 11. 就绪等待（GET /v1/models 200；上限 2400s；同时检查两容器非 Exited/Dead）
+    // 12. 就绪等待（GET /v1/models 200；上限 2400s；同时检查两容器非 Exited/Dead）
     emit_prepare_run(app, model_id, 6, "等待模型加载就绪（加载权重与初始化图）", None, None);
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
@@ -5862,7 +5886,7 @@ async fn start_tensorfold_inner(
         ),
     );
 
-    // 12. 冒烟（失败仅 WARN，不回滚：D9）
+    // 13. 冒烟（失败仅 WARN，不回滚：D9）
     emit_prepare_run(app, model_id, 6, "执行冒烟测试（17×23）", None, None);
     let smoke_client = reqwest::Client::builder()
         .timeout(Duration::from_secs(300))
@@ -5924,7 +5948,7 @@ async fn start_tensorfold_inner(
 
     ensure_tensorfold_start_active(app, model_id)?;
 
-    // 13. 日志转发任务 + 存活监控任务 + model-started（运行态已在拉起容器前发布）
+    // 14. 日志转发任务 + 存活监控任务 + model-started（运行态已在拉起容器前发布）
     spawn_log_tasks(
         app,
         model_id,
