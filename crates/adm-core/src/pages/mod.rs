@@ -1,6 +1,7 @@
 pub mod index;
 pub mod hardware;
 pub mod model_list;
+pub mod model_overlay;
 pub mod settings;
 pub mod dgx_deploy;
 pub mod comfyui;

@@ -58,7 +58,7 @@ ADM-BE 是面向 **DGX Spark（GB10 / sm_121）** 的本地大模型部署工具
 
 ## 支持的模型
 
-模型清单编译期嵌入二进制（源文件 `doc/model.json`，运行期不访问远程）。当前清单 6 个条目（模型列表显示 5 个），均为 `dgx-spark-128G` 适配：
+模型清单编译期嵌入二进制（源文件 `doc/model.json`，运行期不访问远程）。当前清单 7 个条目（模型列表显示 6 个），均为 `dgx-spark-128G` 适配：
 
 | 模型 | 引擎 | 模态 | 体积 | 说明 |
 | --- | --- | --- | --- | --- |
@@ -67,6 +67,7 @@ ADM-BE 是面向 **DGX Spark（GB10 / sm_121）** 的本地大模型部署工具
 | **Qwen3.8-Flash-Next-Uncensored** | vLLM（PLE 补丁镜像） | 多模态 | 124 GB | 去对齐版，PLE n-gram 表 FP8 量化，比 RadixArk 版小 47 GiB |
 | **Ling-3.0-flash-VL-fp8** | **SGLang** | 多模态 | 124 GB | 124B 总参 / 5.5B 激活，262K 上下文；**需多机部署（2 节点）** |
 | **DeepSeek-V4.1-Flash-1214** | **TensorFold**（双机 TP=2） | 文本 / 多模态 | ≈198 GB 权重 + ≈189 GB Engram | EXL3 mul1 2.92bpw，1M 上下文 / 4 并发；**需 2 台 DGX Spark；镜像按清单 `engine_image` 从 registry 拉取（也可用 `build-image.sh` 本地构建并推送）** |
+| **DeepSeek-V4.1-Flash-1214-Ablit** | **TensorFold**（双机 TP=2） | 文本 / 多模态 | ≈121 GB 增量（复用已下载基座；仅下载 651 MB 替换张量） | 去审查（abliterated）版：复用已下载的 `DeepSeek-V4.1-Flash-1214`，仅叠加 104 个 EXL3 `attn.wo_b` 替换张量（L10–35）；独立模型目录，**下载前需先下载基座**，详见 [`doc/model-overlay.md`](doc/model-overlay.md) |
 | **MiniMax-H3-ComfyUI** | **ComfyUI** | 视频生成 | ≈67 GB | NVFP4-AWQ 编码器 + int8 剪枝 DiT（FL2VA / Ref2VA），原生音视频 768p/24fps + 立体声；在「视频生成」页准备与启动，不在模型列表显示 |
 
 对话类模型均支持工具调用与思维链，标注「多模态」的额外支持图像输入。参数随镜像走，不同架构（B12x MLA / NoPE-MLA / qwen3.5-moe 系）的内核与参数**不可跨架构照抄**，具体配方由清单内 `vllm_flags` / `vllm_env` 固定。
@@ -199,6 +200,7 @@ adm-dgxSpark version                             打印版本
 | 字段 | 说明 |
 | --- | --- |
 | `model_download_files` | 统一下载清单：仓库条目 `org/name[/路径或通配]` 或完整文件 URL，**两者不可混用** |
+| `model_overlay` | 模型叠加层（复用已下载基座）：`base_model` / `repo` / `revision` / `tensor_template` / `tensors` / `layer_min` / `layer_max`；只复制基座副本并从公开整包仓库按 HTTP Range 取回替换张量，不重下整包。**基座必须先下载完成**；详见 [`doc/model-overlay.md`](doc/model-overlay.md) |
 | `model_support_devices` | 支持的机型列表，空数组表示全机型可用 |
 | `engine` | `vllm`（缺省）/ `sglang` / `comfyui` / `tensorfold`（双机 TP=2，只使用 `vllm_env` 与 `engine_image`） |
 | `engine_image` | 引擎镜像，为空回退 `vllm_image` |
@@ -215,7 +217,7 @@ adm-dgxSpark version                             打印版本
 ```
 crates/adm-core/     业务逻辑（docker / ssh / 下载 / 模型管理），不依赖 axum / clap
   src/lifecycle.rs   退出清理（停容器 / 杀进程树）
-  src/pages/         index / hardware / model_list / settings / dgx_deploy / comfyui
+  src/pages/         index / hardware / model_list / model_overlay / settings / dgx_deploy / comfyui
 crates/adm-server/   axum：静态资源、RPC、SSE、鉴权、test_ui 同源代理
 crates/adm-cli/      bin `adm-dgxSpark`（clap）：serve / status / model / config / logs / doctor / token / service
 web/                 前端源码（index.html + views/*.js + i18n.js + api.js + types.d.ts），编译期内嵌
@@ -273,6 +275,7 @@ git push origin v1.0.7
 | `doc/vllm-deployment.md` | vLLM 部署全流程、参数表、排查 |
 | `doc/dgx-direct-zero-deploy-plan.md` | DGX 双机直连一键部署方案 |
 | `doc/minimax-h3-single-node-deploy-plan.md` | MiniMax-H3（ComfyUI）单机视频生成方案 |
+| `doc/model-overlay.md` | 模型叠加层（`model_overlay`）：复用已下载基座、Range 取替换张量生成独立模型 |
 | `doc/model.json` | 模型清单（编译期嵌入二进制，运行期不访问远程） |
 
 ## 许可证

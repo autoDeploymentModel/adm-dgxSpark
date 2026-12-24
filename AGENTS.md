@@ -79,11 +79,12 @@ scripts/docker/     ComfyUI / TensorFold 镜像构建脚本与随仓库静态资
 - **测试页 timings**：代理注入 `stream_options.include_usage`，在 `[DONE]` 前合成 llama.cpp 格式 `timings`（有单测）。
 - **DGX 直连部署**：`dgx_deploy_run` 7 步幂等 + 回滚；**绝不 `netplan apply`**；提权走 stdin 送密码，密码不进 argv；事件 detail 统一 `redact()`。双轨 RoCEv2 扩展详见 `doc/deepseek-v41-flash-1214-dual-node-deploy-plan.md` §4.7/§5.7（`multi_node_args.dual_rail` 默认 `true`、`rail2_ip_a=192.168.178.11`、`rail2_ip_b=192.168.178.12`；`dual_rail=false` 时仅配主轨，旧行为不变）。
 - **TensorFold 双机（DeepSeek-V4.1-Flash-1214）**：镜像名由清单 `engine_image` 唯一指定，本机缺失时 `tensorfold_prepare` 步骤 1 / `start` 自动调 `model_list::pull_docker_image` 从 registry 拉取（进度 `model-pull-progress`；仍可用 `scripts/docker/dsv41-tensorfold/build-image.sh` 本地构建并 `--push`），worker 缺失/ident 不一致由 prepare `docker save | ssh docker load` 同步；参数从清单 `vllm_env` 解析（设置页「模型启动参数」的 `launch_params.port` / `launch_params.ctx_size` 覆盖清单 `PORT` / `CONTEXT`，不新增页面调参）；运行仅 Linux `dgx-spark-128G` 且需 2 台节点；第二轨不可达自动 WARN 降级单轨；Engram 源文件优先 ModelScope 国内镜像直连下载（失败回退 hf-mirror/hfd）；`tensorfold_busy` 与下载/启动互斥；日志走 `model_log`（tag `TENSORFOLD` 归 `docker` 源 / `model.runtime`）。详细契约见部署规格文档。
+- **模型叠加层（`model_overlay`）**：`download_model` 要求基座就绪（`.done` + `local_weights_complete`）后，只复制 26 个待改写分片、未改写文件硬链接基座，并从清单 `repo` / `revision` 指向的**公开整包仓库**按 HTTP Range 取回替换张量（不访问 gated overlay 仓库、不需要 HF token、不重下整包）；在 `<data>/.overlay-tmp/<model_id>` 组装成功后原子 rename 到 `<data>/models/<model_id>`，写 `model_overlay.json` 审计；失败/取消清理暂存且不改基座；head 约需 121 GiB 增量，worker 的 TensorFold prepare 仍会 rsync 完整 198 GiB。详见 `doc/model-overlay.md`。
 - **Docker 权限**：本机与远端统一 `docker_perm` 探测（按 socket 实际属组），pkexec 仅在存在图形会话时尝试，否则返回可复制的终端命令。
 
 ## 模型清单
 
-模型清单通过 `include_str!` 编译期嵌入 `doc/model.json`（运行期不访问远程），改清单需重新编译二进制。关键字段：`model_download_files`（仓库条目 `org/name[/路径或通配]` 或完整 URL）、`engine`、`engine_image`、`vllm_image`、`vllm_flags`、`vllm_env`、`vllm_extra_mounts`、`engine_command`、`engine_ready_patterns`、`engine_ready_probe`、`engine_ready_path`、`support_video`、`hidden_in_list`。`engine=tensorfold` 时只使用 `vllm_env`（参数白名单见规格 §4.2，其中 `PORT` / `CONTEXT` 可被设置页 `launch_params` 覆盖）与 `engine_image`，忽略 `vllm_flags` / `vllm_extra_mounts`。
+模型清单通过 `include_str!` 编译期嵌入 `doc/model.json`（运行期不访问远程），改清单需重新编译二进制。关键字段：`model_download_files`（仓库条目 `org/name[/路径或通配]` 或完整 URL）、`model_overlay`（复用已下载基座：`base_model` / `repo` / `revision` / `tensor_template` / `tensors` / `layer_min` / `layer_max`；详见 `doc/model-overlay.md`）、`engine`、`engine_image`、`vllm_image`、`vllm_flags`、`vllm_env`、`vllm_extra_mounts`、`engine_command`、`engine_ready_patterns`、`engine_ready_probe`、`engine_ready_path`、`support_video`、`hidden_in_list`。`engine=tensorfold` 时只使用 `vllm_env`（参数白名单见规格 §4.2，其中 `PORT` / `CONTEXT` 可被设置页 `launch_params` 覆盖）与 `engine_image`，忽略 `vllm_flags` / `vllm_extra_mounts`。
 
 ## 构建与发布
 
@@ -101,5 +102,6 @@ scripts/docker/     ComfyUI / TensorFold 镜像构建脚本与随仓库静态资
 | `doc/logging.md` | 统一 JSONL 运行日志：schema、分类、jq 查询与 AI 分析用法 |
 | `doc/minimax-h3-single-node-deploy-plan.md` | MiniMax-H3（ComfyUI）方案 |
 | `doc/deepseek-v41-flash-1214-dual-node-deploy-plan.md` | DeepSeek-V4.1-Flash-1214 双机部署实施规格（2× DGX Spark · TensorFold EXL3，已实现 v1） |
+| `doc/model-overlay.md` | 模型叠加层（`model_overlay`）：复用已下载基座、公开仓 Range 取替换张量生成独立模型；磁盘/运行/验证说明 |
 | `doc/python-uv-fastapi-refactor-plan.md` | Rust → Python + uv + FastAPI 重构实施规格（契约/接口/模块映射/任务分解/验收/实施记录，未施工） |
 | `doc/model.json` | 模型清单（编译期嵌入二进制，运行期不访问远程） |
