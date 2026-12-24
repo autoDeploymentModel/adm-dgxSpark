@@ -141,7 +141,7 @@ const LOGIN_HTML: &str = r#"<!doctype html>
 <body>
 <form class="card" id="f">
   <h1>ADM-BE 控制台</h1>
-  <p>输入访问 token（服务器上执行 <code>adm token</code> 查看）</p>
+  <p>输入访问 token（服务器上执行 <code>adm-dgxSpark token</code> 查看）</p>
   <input id="t" type="password" placeholder="token" autocomplete="current-password" autofocus>
   <button id="b" type="submit">登录</button>
   <div class="err" id="e"></div>
@@ -165,3 +165,13 @@ const LOGIN_HTML: &str = r#"<!doctype html>
 })();
 </script>
 </body></html>"#;
+
+#[cfg(test)]
+mod tests {
+    use super::LOGIN_HTML;
+
+    #[test]
+    fn login_page_shows_real_cli_name_for_token_command() {
+        assert!(LOGIN_HTML.contains("<code>adm-dgxSpark token</code>"));
+    }
+}

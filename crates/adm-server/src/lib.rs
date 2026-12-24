@@ -218,7 +218,7 @@ fn print_banner(state: &AppSrv, addr: Option<std::net::SocketAddr>, opts: &Serve
     if state.auth.no_auth {
         println!("⚠ 已禁用鉴权（--no-auth）：任何能访问该端口的人都可操作本机 docker/ssh");
     } else {
-        println!("token:  {}（adm token 可查看）", state.auth.token_path().display());
+        println!("token:  {}（adm-dgxSpark token 可查看）", state.auth.token_path().display());
     }
     println!("数据目录: {}", state.ctx.paths.data.display());
 }
