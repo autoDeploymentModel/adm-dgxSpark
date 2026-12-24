@@ -11,7 +11,7 @@
 
 | 项目 | 结论 |
 |---|---|
-| 入口 | **底部导航「视频生成」页**（新增 Tab，路由 `#/video`）：服务状态 + 启动 / 停止 / 重启 / 打开 WebUI / 首次指引（日志见「设置 → 运行日志」）；数据来源于远程 `model.json` 的 ComfyUI 条目（见 §5、附录 B） |
+| 入口 | **底部导航「视频生成」页**（新增 Tab，路由 `#/video`）：服务状态 + 启动 / 停止 / 重启 / 打开 WebUI / 首次指引（日志见「设置 → 运行日志」）；数据来源于内置 `model.json` 的 ComfyUI 条目（见 §5、附录 B） |
 | 引擎 | ComfyUI 自 **v0.30.0** 起**原生支持 MiniMax-H3**（核心节点 + 官方模板，无需第三方插件），推理全程在 ComfyUI 内完成 |
 | 权重获取 | **应用内一键下载**（统一下载清单 `model_download_files` 里 `Comfy-Org/MiniMax-H3/<路径或通配>` 条目，默认 FL2VA+Ref2VA 量化集 **≈67 GB**，走 hf-mirror/代理、断点续传、`.done` 标记）；亦可在 ComfyUI 首次打开模板时用弹窗自助下载（官方默认集 ≈44 GB，仅 FL2VA）；离线预置脚本见 §4.2 |
 | 权重组合 | 文本编码器 `qwen3vl_32b_minimax_h3_nvfp4_awq`（15.69 GB）+ DiT `minimax_h3_fl2va_pruned_int8_convrot`（20.97 GB）+ 双 VAE（5.82 GB）+ turbo 8step LoRA（1.96 GB）；NVFP4 DiT 官方**不存在**（社区 w4a8 见 §7） |
@@ -225,7 +225,7 @@ docker build -t adm-comfyui-h3:nvfp4-20260916 scripts/docker/h3-comfyui
 ### 5.4 配置来源
 
 - 页面在后端模型清单（`fetch_model_list` 结果 / `S().modelList`）中查找 `engine === "comfyui"` 的条目，读取：`engine_image`、`engine_command`、端口、`vllm_env`、`vllm_extra_mounts`、`model_type` 等。
-- 未找到条目 → 页面显示「未配置 ComfyUI 条目（检查远程 model.json）」并禁用启动按钮。
+- 未找到条目 → 页面显示「未配置 ComfyUI 条目（检查 model.json）」并禁用启动按钮。
 - 条目示例见附录 B。
 
 ---

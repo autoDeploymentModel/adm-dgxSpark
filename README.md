@@ -40,7 +40,7 @@
 
 ## 它是什么
 
-ADM-BE 是面向 **DGX Spark（GB10 / sm_121）** 的本地大模型部署工具。推理引擎全部以 Docker 容器运行，权重以 HF safetensors 目录落盘到本机数据目录，镜像与启动配方由远程模型清单统一指定，用户只需要在浏览器里操作。
+ADM-BE 是面向 **DGX Spark（GB10 / sm_121）** 的本地大模型部署工具。推理引擎全部以 Docker 容器运行，权重以 HF safetensors 目录落盘到本机数据目录，镜像与启动配方由内置模型清单统一指定，用户只需要在浏览器里操作。
 
 形态上它是**一个 Rust 二进制**：进程内跑 axum HTTP 服务并提供 Web 控制台（前端为原生 HTML/CSS/JS ESM，无框架、无打包器），同一个二进制同时提供 CLI 子命令，方便无头（headless）主机和 systemd 托管。
 
@@ -58,7 +58,7 @@ ADM-BE 是面向 **DGX Spark（GB10 / sm_121）** 的本地大模型部署工具
 
 ## 支持的模型
 
-模型清单来自远程 `https://adm.tuduoduo.top/b/model.json`（本地示例 `doc/model.json`）。当前清单 6 个条目（模型列表显示 5 个），均为 `dgx-spark-128G` 适配：
+模型清单编译期嵌入二进制（源文件 `doc/model.json`，运行期不访问远程）。当前清单 6 个条目（模型列表显示 5 个），均为 `dgx-spark-128G` 适配：
 
 | 模型 | 引擎 | 模态 | 体积 | 说明 |
 | --- | --- | --- | --- | --- |
@@ -71,7 +71,7 @@ ADM-BE 是面向 **DGX Spark（GB10 / sm_121）** 的本地大模型部署工具
 
 对话类模型均支持工具调用与思维链，标注「多模态」的额外支持图像输入。参数随镜像走，不同架构（B12x MLA / NoPE-MLA / qwen3.5-moe 系）的内核与参数**不可跨架构照抄**，具体配方由清单内 `vllm_flags` / `vllm_env` 固定。
 
-> 清单随服务端更新，本表为写入时快照；以应用内「模型列表」实际显示为准。
+> 清单内置于二进制，随版本发布；本表为写入时快照，以应用内「模型列表」实际显示为准。
 
 ## 快速开始
 
@@ -194,7 +194,7 @@ adm-dgxSpark version                             打印版本
 
 ## 模型清单
 
-模型列表来自远程 `model.json`，本地示例见 `doc/model.json`。除下载清单外，每个模型可携带：
+模型列表来自内置于二进制的 `doc/model.json`（运行期不访问远程）。除下载清单外，每个模型可携带：
 
 | 字段 | 说明 |
 | --- | --- |
@@ -206,7 +206,7 @@ adm-dgxSpark version                             打印版本
 | `engine_command` / `engine_ready_patterns` / `engine_ready_probe` | 自定义容器入口 / 就绪关键字 / HTTP 就绪探针 |
 | `support_video` / `hidden_in_list` | 标记视频模型 / 不在列表显示（如 ComfyUI 条目） |
 
-设置页「模型启动参数」仅保留最大上下文长度（下拉：256K / 512K / 768K / 1M，默认 512K）/ 共享内存 / 监听端口，并以 `extra_args`、`extra_env` 兜底；TP、显存占比、量化、KV Cache、调度、parser 等推理参数全部以模型清单 `vllm_flags` 为准（远程配置唯一权威源）。
+设置页「模型启动参数」仅保留最大上下文长度（下拉：256K / 512K / 768K / 1M，默认 512K）/ 共享内存 / 监听端口，并以 `extra_args`、`extra_env` 兜底；TP、显存占比、量化、KV Cache、调度、parser 等推理参数全部以模型清单 `vllm_flags` 为准（内置清单唯一权威源）。
 
 > ⚠️ 镜像来源决定参数权威：spark-arena/eugr 定制镜像以 [eugr/spark-vllm-docker](https://github.com/eugr/spark-vllm-docker) 为准，官方镜像以 [docs.vllm.ai](https://docs.vllm.ai) 与镜像内 `vllm serve --help` 为准；SGLang 以官方文档与 `sglang.launch_server --help` 为准。**多机模式不要手动写 `--distributed-executor-backend` / `--nnodes` / `--node-rank` / `--master-addr`**，这些由后端自动追加。
 
@@ -273,7 +273,7 @@ git push origin v1.0.7
 | `doc/vllm-deployment.md` | vLLM 部署全流程、参数表、排查 |
 | `doc/dgx-direct-zero-deploy-plan.md` | DGX 双机直连一键部署方案 |
 | `doc/minimax-h3-single-node-deploy-plan.md` | MiniMax-H3（ComfyUI）单机视频生成方案 |
-| `doc/model.json` | 模型清单示例 |
+| `doc/model.json` | 模型清单（编译期嵌入二进制，运行期不访问远程） |
 
 ## 许可证
 

@@ -48,10 +48,10 @@ pub struct RemoteModel {
     /// 适配机型列表（如 "dgx-spark-128G"）；空数组 = 所有机型可用
     #[serde(default)]
     pub model_support_devices: Vec<String>,
-    /// vLLM Docker 镜像（完整名，如 "eugr/spark-vllm-b12x:latest"）；由远程 model.json 唯一指定
+    /// vLLM Docker 镜像（完整名，如 "eugr/spark-vllm-b12x:latest"）；由内置 model.json 唯一指定
     #[serde(default)]
     pub vllm_image: String,
-    /// vLLM 启动参数（如 ["--max-model-len 262144"]）；每条为完整 `--key value` 或 `--flag`，远程覆盖本地同名参数
+    /// vLLM 启动参数（如 ["--max-model-len 262144"]）；每条为完整 `--key value` 或 `--flag`，清单覆盖本地同名参数
     #[serde(default)]
     pub vllm_flags: Vec<String>,
     /// vLLM 容器环境变量（如 ["VLLM_USE_AOT_COMPILE=1"]）；每条 `KEY=VALUE`，注入 docker `-e`，与 vllm_flags 同级（模型清单优先级最高）

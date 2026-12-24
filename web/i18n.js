@@ -397,7 +397,7 @@ const EN = {
   "与 SGLang 模型互斥：128 GB 统一内存不能同时驻留两套权重": "Mutually exclusive with SGLang models: 128 GB unified memory cannot hold both weight sets",
   "日志": "Logs",
   "清空": "Clear",
-  "未配置 ComfyUI 条目（检查远程 model.json）": "No ComfyUI entry configured (check remote model.json)",
+  "未配置 ComfyUI 条目（检查 model.json）": "No ComfyUI entry configured (check model.json)",
   "未配置附加挂载（权重与产物将落在容器内）": "No extra mounts configured (weights and outputs will live inside the container)",
   "当前有模型正在运行（": "Another model is running (",
   "），128 GB 统一内存不能同时驻留两套 H3 权重，请先停止它": "); 128 GB unified memory cannot hold two H3 weight sets — stop it first",

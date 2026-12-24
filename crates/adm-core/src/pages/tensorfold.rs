@@ -3226,7 +3226,7 @@ async fn prepare_step0_preflight(
     }
 }
 
-/// 按远程 model.json 的 `engine_image` 从 registry 拉取镜像：复用 `model_list::pull_docker_image`
+/// 按内置 model.json 的 `engine_image` 从 registry 拉取镜像：复用 `model_list::pull_docker_image`
 /// （CLI/daemon/GPU 预检、多源回退、空闲超时重试一次、untagged tag 修正、`model-pull-progress` 事件）。
 async fn pull_tensorfold_image(ctx: &Arc<Ctx>, model_id: &str, image: &str) -> Result<(), AppError> {
     tf_log(
@@ -5126,7 +5126,7 @@ async fn start_tensorfold_inner(
         std::fs::create_dir_all(&layout.vision_dir)?;
     }
 
-    // 1. 镜像：本机缺失时按远程 model.json 的 engine_image 从 registry 拉取
+    // 1. 镜像：本机缺失时按内置 model.json 的 engine_image 从 registry 拉取
     // （与 prepare 步骤 1 同一策略；已存在则跳过，不重复 pull）
     if image_ident_local(&image).await == "missing" {
         emit_prepare_run(

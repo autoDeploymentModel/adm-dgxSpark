@@ -83,7 +83,7 @@ scripts/docker/     ComfyUI / TensorFold 镜像构建脚本与随仓库静态资
 
 ## 模型清单
 
-远程 `https://adm.tuduoduo.top/b/model.json`（本地示例 `doc/model.json`）。关键字段：`model_download_files`（仓库条目 `org/name[/路径或通配]` 或完整 URL）、`engine`、`engine_image`、`vllm_image`、`vllm_flags`、`vllm_env`、`vllm_extra_mounts`、`engine_command`、`engine_ready_patterns`、`engine_ready_probe`、`engine_ready_path`、`support_video`、`hidden_in_list`。`engine=tensorfold` 时只使用 `vllm_env`（参数白名单见规格 §4.2，其中 `PORT` / `CONTEXT` 可被设置页 `launch_params` 覆盖）与 `engine_image`，忽略 `vllm_flags` / `vllm_extra_mounts`。
+模型清单通过 `include_str!` 编译期嵌入 `doc/model.json`（运行期不访问远程），改清单需重新编译二进制。关键字段：`model_download_files`（仓库条目 `org/name[/路径或通配]` 或完整 URL）、`engine`、`engine_image`、`vllm_image`、`vllm_flags`、`vllm_env`、`vllm_extra_mounts`、`engine_command`、`engine_ready_patterns`、`engine_ready_probe`、`engine_ready_path`、`support_video`、`hidden_in_list`。`engine=tensorfold` 时只使用 `vllm_env`（参数白名单见规格 §4.2，其中 `PORT` / `CONTEXT` 可被设置页 `launch_params` 覆盖）与 `engine_image`，忽略 `vllm_flags` / `vllm_extra_mounts`。
 
 ## 构建与发布
 
@@ -102,4 +102,4 @@ scripts/docker/     ComfyUI / TensorFold 镜像构建脚本与随仓库静态资
 | `doc/minimax-h3-single-node-deploy-plan.md` | MiniMax-H3（ComfyUI）方案 |
 | `doc/deepseek-v41-flash-1214-dual-node-deploy-plan.md` | DeepSeek-V4.1-Flash-1214 双机部署实施规格（2× DGX Spark · TensorFold EXL3，已实现 v1） |
 | `doc/python-uv-fastapi-refactor-plan.md` | Rust → Python + uv + FastAPI 重构实施规格（契约/接口/模块映射/任务分解/验收/实施记录，未施工） |
-| `doc/model.json` | 模型清单示例 |
+| `doc/model.json` | 模型清单（编译期嵌入二进制，运行期不访问远程） |

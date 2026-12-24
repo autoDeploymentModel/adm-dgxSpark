@@ -288,7 +288,7 @@ function el(id) {
   return /** @type {any} */ (document.getElementById(id));
 }
 
-/** ComfyUI 配置条目（远程 model.json 中 engine === "comfyui"） */
+/** ComfyUI 配置条目（内置 model.json 中 engine === "comfyui"） */
 function entry() {
   const list = S().modelList || [];
   return list.find(function (m) {
@@ -358,7 +358,7 @@ function render() {
   const stateText = el("video-state");
   if (!e) {
     dot.className = "video-state-dot";
-    stateText.textContent = _t("未配置 ComfyUI 条目（检查远程 model.json）");
+    stateText.textContent = _t("未配置 ComfyUI 条目（检查 model.json）");
   } else if (stopping) {
     // 停止可能持续数秒（docker stop → rm），先明确告知正在停止
     dot.className = "video-state-dot starting";
@@ -588,7 +588,7 @@ async function handleStart() {
     return;
   }
   const e = entry();
-  if (!e) { notify(_t("未配置 ComfyUI 条目（检查远程 model.json）")); return; }
+  if (!e) { notify(_t("未配置 ComfyUI 条目（检查 model.json）")); return; }
   const st = S();
   if (st.runningModelId && st.runningModelId !== e.model_id) {
     notify(_t("请先停止当前模型再启动 ComfyUI"));
@@ -624,7 +624,7 @@ async function handleStart() {
 }
 
 async function handleStop() {
-  // 不依赖 entry()（远程清单拉不到时也要能停掉正在运行的容器）
+  // 不依赖 entry()（清单缺失时也要能停掉正在运行的容器）
   if (stopping) return;
   stopping = true;
   render();

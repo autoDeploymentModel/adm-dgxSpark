@@ -457,7 +457,7 @@ pub struct ProbeResult {
 }
 
 /// 探活单个远端节点：SSH 执行 nvidia-smi / docker info / 可选镜像 / 模型目录检查。
-/// 镜像（可选）由前端从远程 model.json 的 vllm_image 字段透传；未传时跳过镜像检查（仅校验 GPU/Docker/模型目录）。
+/// 镜像（可选）由前端从内置 model.json 的 vllm_image 字段透传；未传时跳过镜像检查（仅校验 GPU/Docker/模型目录）。
 /// 远端无需探测网卡——SSH 可达即说明互联已通。
 pub async fn multi_node_probe(
     _app: Arc<Ctx>,

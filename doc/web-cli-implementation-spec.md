@@ -476,7 +476,7 @@ export function onAuthLost(cb)                 // 401 时回调（用于弹登�
 - [ ] 更新检查（仅 linux-arm64 弹窗）；跨页共享状态不丢
 
 模型列表
-- [ ] 远端清单 / 本地扫描（`.done`、`.part`）/ 机型过滤
+- [ ] 内置清单 / 本地扫描（`.done`、`.part`）/ 机型过滤
 - [ ] 下载：进度、速度、断点续传、取消（杀进程组）、完成后自动拉镜像；镜像与权重互斥
 - [ ] 启动：vLLM / SGLang / 多机 / ComfyUI；重复点击被挡
 - [ ] 停止、删除、打开 WebUI（远程访问地址正确）、测试页可对话、timings 正确
@@ -541,6 +541,7 @@ export function onAuthLost(cb)                 // 401 时回调（用于弹登�
 | P4 | ✅ 完成 | CLI 全量子命令 + Bearer 鉴权 + `doctor`/`token`/`service` |
 | P5 | ✅ 完成 | CI 改 cargo 构建 + tar.gz（仅二进制）；AGENTS.md / README / doc/web-cli.md 重写 |
 | TensorFold 双机 | ✅ 完成（2026-12-16；2026-12-17 交互简化；2026-12-18 上游升级 v1.4.5 / 看门狗与诊断加固 / 镜像改按清单 `engine_image` 拉取） | `engine=tensorfold` 落地 DeepSeek-V4.1-Flash-1214 双机 TP=2：设置双轨 RoCEv2、`dgx_deploy` 双轨扩展、`pages/tensorfold.rs` 准备/启停/看门狗、RPC 38→40、前端卡片「启动」自动准备（未完成项直接执行 `tensorfold_prepare`）与按钮阶段状态（无弹窗）、`build-image.sh` 与静态资源；2026-12-18 修复 260K 上下文 + 多图请求被看门狗误杀（看门狗默认门槛 0.5/0.25 GiB，清单默认 `VISION_ON_WORKER=1` + `POOL_TOKENS=1048576` 抬高 head 基线）；`cargo test --workspace`、`pnpm typecheck` 全绿；上游镜像 pin 升级 `v1.4.5`（hash `b8fada8cbca9`，修复 0080 主机程序缓存泄漏等）并同步 vendor vision sidecar；2026-12-18 镜像改为按远程 `model.json` 的 `engine_image` 从 registry 拉取（prepare 步骤 1 / start 本机缺失自动 `pull_docker_image`，`tensorfold_setup_status.image.worker` 校 ident，前端 `model-pull-progress` 并入 step 1）；规格见 `doc/deepseek-v41-flash-1214-dual-node-deploy-plan.md` |
+| 内置模型清单 | ✅ 完成（2026-12-24） | `doc/model.json` 经 `include_str!` 编译期嵌入二进制，`fetch_model_list` 不再访问远程 `https://adm.tuduoduo.top/b/model.json`；首页列表与启动配置以二进制内置清单为准，改清单需重新编译 |
 
 P0 验证结果（Windows / debug 构建）：
 - `cargo check --workspace` 通过；`cargo test -p adm-core` 23 passed；`pnpm typecheck` 通过
@@ -561,6 +562,7 @@ P0 验证结果（Windows / debug 构建）：
 9. 构建目录迁回默认 `target/`；`src-tauri/`、`.cargo/config.toml`、`scripts/sign-windows.ps1`、`scripts/generate-icons.py` 已删除。
 10. 「设置 → 运行日志」实时刷新：面板可见时前端才订阅 `model-log`（离开面板退订），且用 `api.js` 新增的 `listenIsolated` **单开一条 SSE**，不重建主连接 topics，避免切换日志页时重连丢 `model-started`/`model-stopped`；事件只作刷新信号，内容仍从日志文件读取，另保留 2s 轮询兜底只落盘不 emit 的日志（设置保存 / Docker 操作等）。当天日志文件尚未生成时轮询不停，文件出现后自动切入；`logger::read_log` 只读文件尾部（最多 2MB / 5000 行），避免高频刷新整文件读入内存。
 11. **统一 JSONL 运行日志**（替代原纯文本 `YYYY-MM-DD.log`）：web / cli / docker / core 全部写入 `<data>/logs/YYYY-MM-DD.jsonl`，每行一个带 `source` / `category` / `tag` / `model_id` / `stream` / `extra` 的 JSON（schema 见 `doc/logging.md`）；旧 `.log` 只读兼容（raw/导出时逐行转换为 JSONL，`source/category=legacy`）。Web：RPC 写操作与错误、登录/退出、服务启停、前端异常上报；CLI：每条命令 start/end（`logs` / `version` 除外，避免日志读取自反馈）；Docker：容器 stdout/stderr、镜像操作、容器退出诊断（不再单独写 `model_exit_*.log` / 多机 `adm_*_rank_0.log`）。设置页仍展示格式化文本，导出改为 `.jsonl`；`adm logs --json` 输出原始 JSONL。
+12. **模型清单内置**（替代原远程拉取）：`pages/model_list.rs::fetch_model_list` 改为解析 `include_str!("../../../../doc/model.json")` 的内置拷贝，运行期不再请求 `https://adm.tuduoduo.top/b/model.json`；首页列表与启动/下载配置均以二进制内置清单为唯一权威源，更新清单需改 `doc/model.json` 并重新编译。
 
 ### 14.3 P0 落地文件
 

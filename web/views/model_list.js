@@ -515,7 +515,7 @@ function getUrlFilename(url) {
   return url ? url.split('/').pop() : null;
 }
 
-// HTML 转义：远端 model.json 内容会拼进 innerHTML / 属性，必须真实转义防注入
+// HTML 转义：内置 model.json 内容会拼进 innerHTML / 属性，必须真实转义防注入
 function escapeHtml(s) {
   if (s == null) return "";
   return String(s)
@@ -1003,8 +1003,8 @@ async function handleStart(btn) {
 
     const device = S().currentDeviceFilter && S().currentDeviceFilter !== "all" ? S().currentDeviceFilter : null;
 
-    // 每次启动前重新拉取远程 model.json，保证 vllm_flags / vllm_image 用的是最新线上配置
-    // （用户改远程清单后无需重启应用 / 重新进入列表页；拉取失败则沿用内存列表，不阻塞启动）
+    // 每次启动前重新获取内置 model.json，保证 vllm_flags / vllm_image 与当前二进制内置配置一致
+    // （拉取失败则沿用内存列表，不阻塞启动）
     try {
       const fresh = await invoke()("fetch_model_list");
       if (Array.isArray(fresh) && fresh.length) S().modelList = fresh;
@@ -1613,7 +1613,7 @@ async function init() {
     })();
   }
 
-  // 互不依赖的接口并发：避免串行等待（尤其 fetch_model_list 走远程 HTTP）
+  // 互不依赖的接口并发：避免串行等待
   const [localR, partsR, dlR, statusR, listR] = await Promise.allSettled([
     invoke()("scan_local_models"),
     invoke()("scan_part_files"),

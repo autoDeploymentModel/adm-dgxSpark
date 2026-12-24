@@ -268,29 +268,12 @@ pub(crate) fn merge_repo_entries(files: &[String]) -> Vec<(String, Vec<String>)>
     }
     merged
 }
+/// 内置模型清单：编译期嵌入 `doc/model.json`（随二进制一同发布，运行期不访问远程）。
+const EMBEDDED_MODEL_LIST: &str = include_str!("../../../../doc/model.json");
+
 pub async fn fetch_model_list() -> Result<Vec<RemoteModel>, AppError> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(|e| format!("创建 HTTP 客户端失败: {}", e))?;
-
-    let response = client
-        .get("https://adm.tuduoduo.top/b/model.json")
-        .send()
-        .await
-        .map_err(|e| format!("获取模型列表失败: {}", e))?;
-
-    if !response.status().is_success() {
-        bail!("服务器返回错误状态码: {}", response.status());
-    }
-
-    let text = response
-        .text()
-        .await
-        .map_err(|e| format!("读取响应文本失败: {}", e))?;
-
-    let mut models: Vec<RemoteModel> = serde_json::from_str(&text)
-        .map_err(|e| format!("解析模型列表失败: {}", e))?;
+    let mut models: Vec<RemoteModel> = serde_json::from_str(EMBEDDED_MODEL_LIST)
+        .map_err(|e| format!("解析内置 model.json 失败: {}", e))?;
 
     // 统一在此处展开分片 URL，使 fetch_model_list 的返回值与下载清单一致；
     // download_model 和前端均直接使用展开后的结果，无需重复展开
@@ -351,7 +334,7 @@ pub async fn download_model(
     // 不在 download_cancel 表中留下无下载对应的死条目
     if model_files.as_ref().map(|f| f.is_empty()).unwrap_or(true) {
         bail!(
-            "模型 {} 缺少下载文件清单（model_download_files 必填），请检查远程 model.json 配置",
+            "模型 {} 缺少下载文件清单（model_download_files 必填），请检查 model.json 配置",
             model_id
         );
     }
@@ -379,7 +362,7 @@ pub async fn download_model(
         if repo_count > 0 {
             if repo_count != files.len() {
                 bail!(
-                    "模型 {} 的 model_download_files 混用了仓库条目与文件 URL 格式，请检查远程 model.json 配置",
+                    "模型 {} 的 model_download_files 混用了仓库条目与文件 URL 格式，请检查 model.json 配置",
                     model_id
                 );
             }
@@ -500,7 +483,7 @@ pub async fn download_model(
 
     // model_url 旧格式单文件下载已废弃：新格式模型必须带 model_download_files
     bail!(
-        "模型 {} 缺少下载文件清单（model_download_files 必填），请检查远程 model.json 配置",
+        "模型 {} 缺少下载文件清单（model_download_files 必填），请检查 model.json 配置",
         model_id
     );
 }
@@ -515,7 +498,7 @@ pub(crate) const PULL_IMAGE_PHASE: &str = "<pull-image>";
 /// 写 .done 标记（scan_local_models 排除）→ 立刻发 download-complete(all)
 /// （前端立即显示「已下载」+ 启动按钮可点）→ 进入镜像拉取阶段（downloading_phase 记
 /// `<pull-image>`，start_model 据此拒绝并发启动，避免与后台拉镜并发 docker pull）
-/// 并拉取 vLLM 镜像（镜像策略：远程 model.json 的 vllm_image 字段唯一指定）。
+/// 并拉取 vLLM 镜像（镜像策略：内置 model.json 的 engine_image / vllm_image 字段唯一指定）。
 async fn finish_model_download(
     app: &Arc<Ctx>,
     model_id: &str,
@@ -531,16 +514,16 @@ async fn finish_model_download(
     if let Ok(mut map) = app.st().downloading_phase.lock() {
         map.insert(model_id.to_string(), PULL_IMAGE_PHASE.to_string());
     }
-    // 镜像名必须由后端重新拉取远程清单解析（与启动流程一致），不能依赖前端卡片透传——
-    // 远程配置更新后旧卡片透传值为空，会导致镜像被静默跳过，最终启动时才报「镜像尚未下载」。
+    // 镜像名必须由后端重新解析内置清单（与启动流程一致），不能依赖前端卡片透传——
+    // 清单变更后旧卡片透传值为空，会导致镜像被静默跳过，最终启动时才报「镜像尚未下载」。
     // ComfyUI 镜像同样由 registry 拉取（应用内不再提供构建流程）。
     let resolved_image = resolve_engine_image(model_id, vllm_image.as_deref()).await;
     if let Some(image) = resolved_image {
         pull_image_if_configured(app, model_id, Some(&image)).await;
     } else {
-        // 无法解析镜像名（远程清单拉取失败且无前端兜底，或清单缺 image 字段）：明确报错，不静默
+        // 无法解析镜像名（清单缺 image 字段且无前端兜底）：明确报错，不静默
         let msg = format!(
-            "[ERROR] 模型 {} 无法解析镜像配置（远程 model.json 的 engine_image / vllm_image 必填，或远程清单拉取失败），镜像未拉取；请检查网络后重新点击「下载」触发",
+            "[ERROR] 模型 {} 无法解析镜像配置（model.json 的 engine_image / vllm_image 必填），镜像未拉取；请重新点击「下载」触发",
             model_id
         );
         crate::common::utils::logger::write_log("ERROR", "DOWNLOAD", &msg);
@@ -559,7 +542,7 @@ async fn finish_model_download(
                 "model_id": model_id,
                 "type": "image-pull-failed",
                 "image": "",
-                "error": "无法解析镜像配置（远程 model.json 的 engine_image / vllm_image 必填，或远程清单拉取失败）",
+                "error": "无法解析镜像配置（model.json 的 engine_image / vllm_image 必填）",
             }),
         )
         .ok();
@@ -1520,9 +1503,9 @@ async fn stop_hfd_process_group_gracefully(
     let _ = tokio::time::timeout(std::time::Duration::from_secs(5), rx).await;
 }
 
-/// 从远程 model.json 解析指定模型的权威镜像（与启动流程一致，镜像由远程唯一指定）：
+/// 从内置 model.json 解析指定模型的权威镜像（与启动流程一致，镜像由清单唯一指定）：
 /// 优先 `engine_image`（当前引擎专用），为空回退旧字段 `vllm_image`。
-/// 远程拉取失败时回退到前端透传的 fallback；两者都没有返回 None。
+/// 清单解析失败时回退到前端透传的 fallback；两者都没有返回 None。
 async fn resolve_engine_image(model_id: &str, fallback: Option<&str>) -> Option<String> {
     let from_fallback = || {
         fallback
@@ -3521,12 +3504,12 @@ async fn start_multi_node(
     // 多机容器输出统一写入按日 JSONL 运行日志（source=docker，带 model_id/stream），
     // 不再额外落一份 adm_<engine>_<model>_rank_0.log，避免日志分散。
 
-    // 镜像由远程 model.json 的 engine_image / vllm_image 字段唯一指定（每模型独立配置），缺字段视为清单错误。
+    // 镜像由内置 model.json 的 engine_image / vllm_image 字段唯一指定（每模型独立配置），缺字段视为清单错误。
     let image = vllm_image
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| AppError::msg(format!("模型 {} 缺少镜像配置（远程 model.json 的 engine_image / vllm_image 必填）", model_id)))?
+        .ok_or_else(|| AppError::msg(format!("模型 {} 缺少镜像配置（model.json 的 engine_image / vllm_image 必填）", model_id)))?
         .to_string();
     let default_shm = "64g";
     let shm_size = if vllm_args.shm_size.is_empty() { default_shm.to_string() } else { vllm_args.shm_size.clone() };
@@ -4396,7 +4379,7 @@ async fn start_comfyui_docker(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| AppError::msg(format!("模型 {} 缺少镜像配置（ComfyUI 引擎需在远程 model.json 指定 engine_image）", model_id)))?
+        .ok_or_else(|| AppError::msg(format!("模型 {} 缺少镜像配置（ComfyUI 引擎需在 model.json 指定 engine_image）", model_id)))?
         .to_string();
     crate::common::utils::logger::write_log("INFO", "DOCKER", &format!("[{}] 使用 ComfyUI 镜像 {}", model_id, image));
     crate::common::utils::logger::model_log(
@@ -4753,13 +4736,13 @@ async fn start_vllm_docker(
     // 多机模式由 start_multi_node 强制 mp，用户无需（也不应）手动配置分布式后端。
     vllm_args.distributed_executor_backend.clear();
 
-    // 镜像由远程 model.json 的 engine_image / vllm_image 字段唯一指定（每模型独立配置），本地不再保留硬编码兜底；
+    // 镜像由内置 model.json 的 engine_image / vllm_image 字段唯一指定（每模型独立配置），本地不再保留硬编码兜底；
     // 缺字段视为模型清单配置错误，直接拒绝启动。
     let image = vllm_image
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| AppError::msg(format!("模型 {} 缺少镜像配置（远程 model.json 的 engine_image / vllm_image 必填）", model_id)))?
+        .ok_or_else(|| AppError::msg(format!("模型 {} 缺少镜像配置（model.json 的 engine_image / vllm_image 必填）", model_id)))?
         .to_string();
     crate::common::utils::logger::write_log("INFO", "DOCKER", &format!("[{}] 使用镜像 {}", model_id, image));
     app.emit("model-log", serde_json::json!({
@@ -4790,7 +4773,7 @@ async fn start_vllm_docker(
             let stdout = String::from_utf8_lossy(&o.stdout).into_owned();
             if stdout.contains("VLLM_BIN_MISSING") {
                 let hint = if stdout.contains("IMAGE_IS_SGLANG") {
-                    "（检测到该镜像内是 sglang 而非 vllm：若这是 SGLang 模型，请在远程 model.json 为该模型标注 \"engine\": \"sglang\"；否则说明此 tag 实际被 SGLang 镜像占用/打错，请改用真正的 vLLM 镜像，如本清单其他模型使用的 ghcr.io/spark-arena/dgx-vllm-eugr-nightly-b12x）"
+                    "（检测到该镜像内是 sglang 而非 vllm：若这是 SGLang 模型，请在 model.json 为该模型标注 \"engine\": \"sglang\"；否则说明此 tag 实际被 SGLang 镜像占用/打错，请改用真正的 vLLM 镜像，如本清单其他模型使用的 ghcr.io/spark-arena/dgx-vllm-eugr-nightly-b12x）"
                 } else {
                     ""
                 };
@@ -5136,7 +5119,7 @@ async fn start_sglang_docker(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| AppError::msg(format!("模型 {} 缺少镜像配置（SGLang 引擎需在远程 model.json 指定 engine_image）", model_id)))?
+        .ok_or_else(|| AppError::msg(format!("模型 {} 缺少镜像配置（SGLang 引擎需在 model.json 指定 engine_image）", model_id)))?
         .to_string();
     crate::common::utils::logger::write_log("INFO", "DOCKER", &format!("[{}] 使用 SGLang 镜像 {}", model_id, image));
     app.emit("model-log", serde_json::json!({
@@ -5164,7 +5147,7 @@ async fn start_sglang_docker(
             let stdout = String::from_utf8_lossy(&o.stdout).into_owned();
             if stdout.contains("SGLANG_PKG_MISSING") {
                 let hint = if stdout.contains("IMAGE_IS_VLLM") {
-                    "（检测到该镜像内是 vllm 而非 sglang：若这是 vLLM 模型，请去掉远程 model.json 中该模型的 \"engine\": \"sglang\" 配置；否则请改用真正的 SGLang 镜像）"
+                    "（检测到该镜像内是 vllm 而非 sglang：若这是 vLLM 模型，请去掉 model.json 中该模型的 \"engine\": \"sglang\" 配置；否则请改用真正的 SGLang 镜像）"
                 } else {
                     ""
                 };
@@ -6007,5 +5990,18 @@ mod tests {
         ctx.end_start();
         let st = get_model_status(ctx.clone()).await.unwrap();
         assert!(st.running && !st.starting, "启动结束后应恢复 running");
+    }
+
+    /// 内置清单（doc/model.json 编译期嵌入）可直接解析：条目非空、model_id 唯一
+    #[tokio::test]
+    async fn embedded_model_list_parses() {
+        let models = fetch_model_list().await.expect("内置 model.json 应可解析");
+        assert!(!models.is_empty(), "内置清单不应为空");
+        let mut ids = HashSet::new();
+        for m in &models {
+            let id = m.model_id.trim();
+            assert!(!id.is_empty(), "model_id 不能为空");
+            assert!(ids.insert(id.to_string()), "model_id 重复: {}", id);
+        }
     }
 }
