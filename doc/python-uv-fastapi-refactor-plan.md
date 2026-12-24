@@ -31,7 +31,7 @@ pnpm typecheck
 
 | 项 | 现状（施工时必须保持） |
 |---|---|
-| 版本 | `Cargo.toml` `[workspace.package] version = "1.0.9"`；`package.json` 1.0.8（不一致，不去改它）；`adm-dgxSpark version` 输出 `adm 1.0.9` |
+| 版本 | `Cargo.toml` `[workspace.package] version = "1.0.9"`；`package.json` 1.0.8（不一致，不去改它）；`adm version` 输出 `adm 1.0.9` |
 | Rust 体量 | 35 个 `.rs`：`model_list.rs` 5886、`tensorfold.rs` 5765、`dgx_deploy.rs` 1533、`settings.rs` 1147、`test_ui.rs` 887、`logger.rs` 684、`tensorfold_ref_bundle.rs` 679、`main.rs` 683、`platform.rs` 612、`rpc.rs` 526… |
 | 前端 | `web/index.html`、`api.js`、`i18n.js`、`types.d.ts`、`model_types.json`、`views/{model_list,settings,test,video}.js` —— **零改动** |
 | 静态/内嵌 | `web/**` 内嵌（`include_dir!`）+ `--web-dir` 磁盘；测试页 UI `crates/adm-server/ui/{index.html,style.css,app.js}`；`scripts/docker/dsv41-tensorfold/{seccomp-io-uring.json,vision/**,ref-bundle/**}` 用 `include_str!/include_bytes!` 内嵌 |
@@ -39,7 +39,7 @@ pnpm typecheck
 | SSE | 12 个事件名；`ctx.emit`/`app.emit` 约 53 处调用点；`logger::model_log` 先落盘再 emit |
 | 鉴权 | `<data>/token`（32 hex，0600）+ `sessions.json` + cookie `adm_session` + CLI Bearer + 同 IP 5 次失败限速 10s |
 | 日志 | `<data>/logs/YYYY-MM-DD.jsonl`，schema v1（`doc/logging.md`）；旧 `.log` 只读兼容 |
-| CLI | 二进制名 `adm-dgxSpark`（文档简称 `adm`）；子命令 `serve`(默认)/`status`/`model list\|start\|stop\|download\|cancel`/`config get\|set`/`logs`/`doctor`/`token`/`service install\|uninstall`/`version`；退出码 `0/1/2/3/4/5` |
+| CLI | 命令名 `adm`（发布产物 `adm-dgxSpark`，另保留 `adm-dgxSpark` 兼容软链/入口）；子命令 `serve`(默认)/`status`/`model list\|start\|stop\|download\|cancel`/`config get\|set`/`logs`/`doctor`/`token`/`service install\|uninstall`/`version`；退出码 `0/1/2/3/4/5` |
 | 外部命令 | `docker`、`ssh`/`scp`、`nvidia-smi`、`aria2c`、`script`、`pkexec`、`systemctl`/`journalctl` 等（均经子进程调用；密码路径现由 `russh` 纯 Rust 客户端承担） |
 | Rust 单测 | `app_state`、`types`、`container_exit`、`docker_perm`、`logger`、`lossy_lines`、`platform`、`dgx_deploy`、`model_list`、`tensorfold`、`test_ui` 共 11 个 `#[cfg(test)]` 模块 |
 
@@ -203,7 +203,7 @@ HTTP 400
 
 | 命令 | 关键行为 |
 |---|---|
-| `adm-dgxSpark`（无子命令） | 等价 `serve`（默认 `--host 0.0.0.0 --port 7788`） |
+| `adm`（无子命令） | 等价 `serve`（默认 `--host 0.0.0.0 --port 7788`） |
 | `serve` | `--host`（默认 `0.0.0.0`）、`--port`（默认 7788）、`--web-dir <dir>`、`--token <t>`、`--no-auth`、`--open`、`--no-auto-permission`；绑定失败含 `PORT_IN_USE|...` → 退出码 3；启动横幅逐行照抄 `adm-server/src/lib.rs::print_banner`；写 `adm.pid`；SIGINT/SIGTERM 优雅关闭（10s 上限）→ `cleanup_processes` → 删 pid |
 | `status [--json]` | 经发现的 HTTP 查状态；无服务退出 4 |
 | `model list [--json]`、`model start <model_id> [--device]`、`model stop`、`model download <model_id>`、`model cancel <model_id>` | 经 HTTP RPC；输出与 `main.rs` 一致 |
@@ -256,7 +256,7 @@ HTTP 400
 | HTTP 客户端 | **httpx**（异步流式；显式 `trust_env=False` 或按配置 `proxy=`） |
 | SSH | 密钥路径走系统 `ssh`/`scp` 子进程；密码路径用 **asyncssh** |
 | 系统 | **psutil** + `nvidia-smi`/`docker` 子进程 |
-| CLI | **typer**（Click）；入口 `adm-dgxSpark = "adm.cli.main:main"` |
+| CLI | **typer**（Click）；入口 `adm = "adm.cli.main:main"`（另保留 `adm-dgxSpark` 兼容入口） |
 | 测试 | **pytest** + **pytest-asyncio**（`asyncio_mode = "auto"`）；HTTP 测试用 `httpx.AsyncClient(transport=ASGITransport(app=...))` |
 | 打包 | **hatchling** wheel；入口点 + 资源 `force-include`（见下） |
 
@@ -283,6 +283,7 @@ dependencies = [
 ]
 
 [project.scripts]
+adm = "adm.cli.main:main"
 adm-dgxSpark = "adm.cli.main:main"
 
 [dependency-groups]
@@ -347,7 +348,7 @@ tests/
   conftest.py unit/ contract/ fixtures/
 ```
 
-入口函数映射：`adm-dgxSpark = adm.cli.main:main`；`python -m adm` 等价。
+入口函数映射：`adm = adm.cli.main:main`（另保留 `adm-dgxSpark` 兼容入口）；`python -m adm` 等价。
 
 ### 4.1 `errors.py`
 
@@ -652,10 +653,10 @@ async def run_exec(
 
 | ID | 任务 | 涉及文件 | 验证 / 判据 |
 |---|---|---|---|
-| P0-1 | 建 `pyproject.toml`、`uv sync` 生成 `uv.lock`、`src/adm` 包骨架、`adm/errors.py`、`adm/resources.py`、`__init__.py`（版本 1.0.9）、`__main__.py`、`adm-dgxSpark version` | `pyproject.toml`、`uv.lock`、`src/adm/**` | `uv sync` 成功；`uv run adm-dgxSpark version` 输出 `adm 1.0.9`；`uv run python -m adm version` 同 |
+| P0-1 | 建 `pyproject.toml`、`uv sync` 生成 `uv.lock`、`src/adm` 包骨架、`adm/errors.py`、`adm/resources.py`、`__init__.py`（版本 1.0.9）、`__main__.py`、`adm version` | `pyproject.toml`、`uv.lock`、`src/adm/**` | `uv sync` 成功；`uv run adm version` 输出 `adm 1.0.9`；`uv run python -m adm version` 同 |
 | P0-2 | 迁移 `types.py`、`config.py`（Paths 与 `data_dir`）与单测 | `core/types.py`、`core/config.py`、`tests/unit/test_types.py` | `uv run pytest -q tests/unit/test_types.py`；`multi_node_dist_init_port_normalized` 等等价用例通过；`ADM_DATA_DIR` 覆盖测试通过 |
 | P0-3 | 迁移 `logger.py`、`lossy_lines.py`、`container_exit.py` 与单测 | `core/logger.py`、`core/lossy_lines.py`、`core/container_exit.py`、`tests/unit/test_logger.py` 等 | `uv run pytest -q tests/unit/test_logger.py tests/unit/test_lossy_lines.py tests/unit/test_container_exit.py`；JSONL 行字段/schema/legacy 转换用例通过 |
-| P0-4 | `ctx.py`/`state.py`/`events.py` 骨架 + `app.py`/`router.py`/`rpc.py` 骨架（40 命令注册表全 501 占位、未知 404、非法 JSON 400、空 body 默认）+ `/api/health` + `static_files.py`（内嵌/`--web-dir`、登录页、SPA 回退）+ `auth.py` 基础（token 加载、cookie 登录、Bearer、限速按 §4.5） | `ctx.py`、`state.py`、`server/{app,router,rpc,events,static_files,auth}.py`、`errors.py` | `uv run pytest -q tests/contract/test_routes.py tests/contract/test_auth.py`；`uv run adm-dgxSpark serve --web-dir web --no-auth --port 7788` 浏览器可打开登录/首页；`curl /api/health` 200；未登录 `GET /` 返回登录页、RPC 401 |
+| P0-4 | `ctx.py`/`state.py`/`events.py` 骨架 + `app.py`/`router.py`/`rpc.py` 骨架（40 命令注册表全 501 占位、未知 404、非法 JSON 400、空 body 默认）+ `/api/health` + `static_files.py`（内嵌/`--web-dir`、登录页、SPA 回退）+ `auth.py` 基础（token 加载、cookie 登录、Bearer、限速按 §4.5） | `ctx.py`、`state.py`、`server/{app,router,rpc,events,static_files,auth}.py`、`errors.py` | `uv run pytest -q tests/contract/test_routes.py tests/contract/test_auth.py`；`uv run adm serve --web-dir web --no-auth --port 7788` 浏览器可打开登录/首页；`curl /api/health` 200；未登录 `GET /` 返回登录页、RPC 401 |
 | P0-5 | `lifecycle.py` 骨架、CLI `serve`（参数/横幅/`adm.pid`/信号退出/清理挂钩）、启动失败退出码 3；`test_ui` 占位返回 501 | `lifecycle.py`、`cli/{main,commands}.py`、`server/app.py` | 启动后 `<data>/adm.pid` 存在；SIGTERM 后 pid 删除、退出码 0；端口被占用再启动退出码 3；`restart` 后旧会话 cookie 仍有效 |
 | P0-6 | 资源打包落地：`assets/test-ui/` 迁入（文件复制，原文不动）；`resources.py` 完成；`uv build` 生成 wheel 并验证 wheel 内资源；`tests/unit/test_resources.py` | `assets/test-ui/**`、`resources.py`、`tests/unit/test_resources.py` | `uv build` 成功；在临时 venv 安装 wheel 后 `read_asset` 可读 `web/index.html`、`test-ui/app.js`、`dsv41-tensorfold/seccomp-io-uring.json`；哈希与源文件一致 |
 | P0-7 | 建立差分测试骨架与 fixture 目录（参考 Rust 版抓取脚本 + 归一化工具 + `tests/conftest.py`） | `tests/conftest.py`、`tests/fixtures/**`、`scripts/dev/capture_fixtures.py`（或 `tests/tools/`） | `uv run pytest -q tests/contract` 通过；Rust 版基线抓取命令可重复运行并产出 fixture |
@@ -710,7 +711,7 @@ async def run_exec(
 | ID | 任务 | 涉及文件 | 验证 / 判据 |
 |---|---|---|---|
 | P5-1 | CLI 全量（`status`/`model *`/`config get\|set`/`logs [-f] [--json]`/`doctor [--json]`/`token [--rotate]`/`service install\|uninstall [--print] [--user]`）+ 退出码 0–5 + 发现逻辑 + CLI 日志 | `cli/**`、`tests/contract/test_cli.py` | 有/无服务两种路径；golden 对比 stdout（去路径/时间）、退出码；`-f` 跟随新增日志；`doctor` JSON/人类输出对齐 |
-| P5-2 | 打包与发布物改造：`uv build` wheel + 独立 venv 打包 tar.gz（保留资源文件名约定与安装路径）+ `build.sh`/`install.sh`/systemd 单元更新（`ExecStart` 指向 venv 内 `adm-dgxSpark serve --host 0.0.0.0 --port 7788`） | `pyproject.toml`、`build.sh`、`install.sh`、CI 相关 | 干净 Linux 机器 `install.sh` 新装/升级/回滚通过；systemd 启动后 `systemctl status` 正常；旧版本升级到新包后 token/会话仍有效 |
+| P5-2 | 打包与发布物改造：`uv build` wheel + 独立 venv 打包 tar.gz（保留资源文件名约定与安装路径）+ `build.sh`/`install.sh`/systemd 单元更新（`ExecStart` 指向 venv 内 `adm serve --host 0.0.0.0 --port 7788`，保留 `adm-dgxSpark` 兼容入口） | `pyproject.toml`、`build.sh`、`install.sh`、CI 相关 | 干净 Linux 机器 `install.sh` 新装/升级/回滚通过；systemd 启动后 `systemctl status` 正常；旧版本升级到新包后 token/会话仍有效 |
 | P5-3 | CI 改造 `.github/workflows/build.yml`：`uv sync --frozen` → `uv run pytest` → `pnpm typecheck` → 打包/发布（`ubuntu-24.04-arm`，同资产名 `adm-dgxSpark-aarch64-linux.tar.gz`；`v*` tag 上传发布） | `.github/workflows/build.yml` | CI 在 arm64 全绿；tag 构建产出可安装包 |
 | P5-4 | 文档同步（AGENTS.md 强制）：更新 `AGENTS.md`（开发命令 uv/pytest/pnpm、结构、业务规则映射到 Python 路径、移除 Rust 工具链描述）、`doc/web-cli.md`（安装/systemd/CLI/排障）、`doc/web-cli-implementation-spec.md`（实施记录/偏差注记）、必要时 `doc/logging.md`/`README.md` | 上述文档 | 文档内命令逐条可执行；无残留过时 Rust 构建说明（历史方案文档/`doc/model.json`/`scripts/docker/**` 保留） |
 | P5-5 | 全量验收（§10）+ 安全清单（§8）+ 真机/浏览器冒烟 | — | §10 全勾、§8 全勾、差分套件全绿 |
@@ -721,8 +722,8 @@ async def run_exec(
 ## 10. 验收清单（P5 必过）
 
 **启动 / 运维**
-- [ ] `adm-dgxSpark serve` 横幅含本机与局域网 URL、token 路径、数据目录（与 Rust 版一致）；`Ctrl+C`/SIGTERM 后容器清理、任务取消、`adm.pid` 删除、退出 0
-- [ ] 端口占用 → 退出码 3；`adm-dgxSpark status --json`、`logs`、`doctor`、`token` 正常；无服务时提示并退出 4
+- [ ] `adm serve` 横幅含本机与局域网 URL、token 路径、数据目录（与 Rust 版一致）；`Ctrl+C`/SIGTERM 后容器清理、任务取消、`adm.pid` 删除、退出 0
+- [ ] 端口占用 → 退出码 3；`adm status --json`、`logs`、`doctor`、`token` 正常；无服务时提示并退出 4
 - [ ] 默认 `0.0.0.0:7788`；`--host 127.0.0.1` 外部不可达；`--no-auth` 有警告；`ADM_DATA_DIR` 生效；`--web-dir web` 热更新可用
 - [ ] 未登录 `GET /` 返回登录页；token 登录下 cookie 会话 7 天且重启有效；错 token 5 次 → 429（10s）；CLI Bearer 可用
 

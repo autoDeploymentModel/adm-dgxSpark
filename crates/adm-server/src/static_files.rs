@@ -165,3 +165,18 @@ const LOGIN_HTML: &str = r#"<!doctype html>
 })();
 </script>
 </body></html>"#;
+
+#[cfg(test)]
+mod tests {
+    use super::LOGIN_HTML;
+
+    #[test]
+    fn login_page_token_command_matches_cli_name() {
+        let hint = format!("<code>{} token</code>", adm_core::CLI_NAME);
+        assert!(
+            LOGIN_HTML.contains(&hint),
+            "登录页应提示 `{} token`",
+            adm_core::CLI_NAME
+        );
+    }
+}

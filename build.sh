@@ -65,14 +65,14 @@ case "$HOST_TAG" in
   *) EXE="" ;;
 esac
 
-BIN="$OUT_DIR/adm-dgxSpark$EXE"
+BIN="$OUT_DIR/adm$EXE"
 if [ ! -f "$BIN" ]; then
   echo "!! 找不到编译产物：$BIN" >&2
   exit 1
 fi
 
 mkdir -p dist
-OUT="dist/adm-dgxSpark${EXE}"
+OUT="dist/adm${EXE}"
 cp -f "$BIN" "$OUT"
 
 if command -v wc >/dev/null 2>&1; then

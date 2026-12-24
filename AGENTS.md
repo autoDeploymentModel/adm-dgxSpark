@@ -1,6 +1,6 @@
 # ADM-BE — Agent 指南
 
-无 GUI 的单二进制 `adm-dgxSpark`：进程内跑 axum HTTP 服务，浏览器访问 `http://<host>:7788` 使用全部功能；CLI 子命令覆盖运维动作。前端为原生 HTML/CSS/JS ESM（无框架、无打包器）。
+无 GUI 的单二进制 `adm`（兼容命令 `adm-dgxSpark`）：进程内跑 axum HTTP 服务，浏览器访问 `http://<host>:7788` 使用全部功能；CLI 子命令覆盖运维动作。前端为原生 HTML/CSS/JS ESM（无框架、无打包器）。
 
 ## 硬性规则
 
@@ -10,10 +10,10 @@
 
 ```bash
 cargo run -p adm-cli -- serve --web-dir web   # 开发模式（前端从磁盘读，刷新即生效）
-cargo build --release -p adm-cli              # 产物 target/release/adm-dgxSpark
+cargo build --release -p adm-cli              # 产物 target/release/adm
 cargo test --workspace                        # Rust 单测（含 test_ui 代理/SSE timings）
 pnpm typecheck                                # 前端类型检查（jsconfig + checkJs，改完必跑）
-adm-dgxSpark doctor                           # 环境自检（docker / GPU / token / 残留容器）
+adm doctor                                    # 环境自检（docker / GPU / token / 残留容器）
 ```
 
 ## 工程结构
@@ -27,7 +27,7 @@ crates/adm-core/    业务逻辑（docker / ssh / 下载 / 模型管理），不
   src/common/       config / error / ssh(+ssh_pw) / types / utils（platform 等）
   src/pages/        index / hardware / model_list / settings / dgx_deploy / comfyui / tensorfold
 crates/adm-server/  axum：router / rpc / events(SSE) / auth / static_files / test_ui
-crates/adm-cli/     bin `adm-dgxSpark`（clap）：serve（默认）/ status / model / config / logs / doctor / token / service / version
+crates/adm-cli/     bin `adm`（clap；兼容命令 `adm-dgxSpark`）：serve（默认）/ status / model / config / logs / doctor / token / service / version
 web/                前端源码（index.html + views/*.js + i18n.js + api.js + types.d.ts + model_types.json），include_dir 内嵌
  doc/                规格与方案文档
 scripts/docker/     ComfyUI / TensorFold 镜像构建脚本与随仓库静态资源（不参与编译）
@@ -87,8 +87,9 @@ scripts/docker/     ComfyUI / TensorFold 镜像构建脚本与随仓库静态资
 
 ## 构建与发布
 
-- CI：`.github/workflows/build.yml`，`v*` 标签或手动 `workflow_dispatch` 触发；单 job `ubuntu-24.04-arm`（`aarch64-unknown-linux-gnu`），依次 `cargo test --workspace --target …` → `cargo build --release -p adm-cli --target …` → `strip` 打包 `dist/adm-dgxSpark-aarch64-linux.tar.gz`（内含 `/usr/bin/adm-dgxSpark`，仅二进制，不打 deb）→ 上传 artifact；标签构建再经 `softprops/action-gh-release` 发布。
-- 版本号唯一真源：根 `Cargo.toml` 的 `[workspace.package] version`（用于 `adm-dgxSpark version` 与更新检查）。
+- CI：`.github/workflows/build.yml`，`v*` 标签或手动 `workflow_dispatch` 触发；单 job `ubuntu-24.04-arm`（`aarch64-unknown-linux-gnu`），依次 `cargo test --workspace --target …` → `cargo build --release -p adm-cli --target …` → `strip` 打包 `dist/adm-dgxSpark-aarch64-linux.tar.gz`（内含 `/usr/bin/adm` 与 `/usr/bin/adm-dgxSpark` 兼容软链，不打 deb）→ 上传 artifact；标签构建再经 `softprops/action-gh-release` 发布。
+- 版本号唯一真源：根 `Cargo.toml` 的 `[workspace.package] version`（用于 `adm version` 与更新检查）。
+- CLI 命令名唯一真源：`adm-core` 的 `CLI_NAME`（clap 帮助名与登录页 token 提示均有单测对齐）。
 - 前端修改必须同步 `pnpm typecheck`；Rust 改动跑 `cargo test --workspace`。
 
 ## 文档

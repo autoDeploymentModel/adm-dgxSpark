@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 
 #[derive(Parser)]
 #[command(
-    name = "adm-dgxSpark",
+    name = adm_core::CLI_NAME,
     version = adm_core::VERSION,
     about = "ADM-BE 大模型部署控制台（无 GUI，Web 操作）"
 )]
@@ -479,7 +479,7 @@ fn apply_setting(mut cur: Value, key: &str, value: &str) -> Result<Value, String
             *slot = parsed;
             Ok(cur)
         }
-        None => Err(format!("未知配置项: {}（可用 `adm-dgxSpark config get` 查看）", key)),
+        None => Err(format!("未知配置项: {}（可用 `adm config get` 查看）", key)),
     }
 }
 
@@ -564,7 +564,7 @@ fn token(args: TokenArgs) -> i32 {
             0
         }
         Err(_) => {
-            eprintln!("token 尚未生成（首次 `adm-dgxSpark serve` 时自动创建）：{}", path.display());
+            eprintln!("token 尚未生成（首次 `adm serve` 时自动创建）：{}", path.display());
             adm_core::common::utils::logger::cli_event(
                 "WARN",
                 &format!("token 尚未生成：{}", path.display()),
@@ -580,13 +580,13 @@ fn service(sub: ServiceCmd) -> i32 {
     match sub {
         ServiceCmd::Install { print, user } => {
             let exe = std::env::current_exe()
-                .unwrap_or_else(|_| PathBuf::from("/usr/local/bin/adm-dgxSpark"));
+                .unwrap_or_else(|_| PathBuf::from("/usr/local/bin/adm"));
             let unit = unit_text(user.as_deref())
                 .replace("__ADM_BIN__", &exe.display().to_string());
             if print || !is_root() || cfg!(not(target_os = "linux")) {
                 println!("{}", unit);
                 if !print {
-                    println!("# 需要 root：sudo adm-dgxSpark service install");
+                    println!("# 需要 root：sudo adm service install");
                 }
                 return 0;
             }
@@ -679,5 +679,19 @@ fn open_browser(url: &str) {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn cli_command_name_is_adm() {
+        assert_eq!(Cli::command().get_name(), adm_core::CLI_NAME);
+        assert_eq!(adm_core::CLI_NAME, "adm");
+        assert!(Cli::try_parse_from(["adm", "token"]).is_ok());
+        assert!(Cli::try_parse_from(["adm", "serve"]).is_ok());
     }
 }
