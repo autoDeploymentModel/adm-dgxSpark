@@ -111,6 +111,40 @@ pub struct RemoteModel {
     /// 测试页不再加载对话 UI（引导改用 /v1/videos API）
     #[serde(default)]
     pub support_video: bool,
+    /// 叠加模型规格（缺省 = 普通整模型）：基座 `base_model` 已下载完成时，只从公开整包仓库
+    /// 按 HTTP Range 取回需要替换的张量并叠加到基座副本，生成独立的 `<data>/models/<model_id>`；
+    /// 基座未就绪时 `download_model` 直接报错并提示先下载基座（不静默重下整包）。
+    #[serde(default)]
+    pub model_overlay: Option<ModelOverlaySpec>,
+}
+
+/// 模型叠加规格（`RemoteModel.model_overlay`）：用少量替换张量把基座权重变成另一个独立模型。
+///
+/// 目前用于 EXL3 量化模型的 `attn.wo_b` abliteration 叠加层（DeepSeek-V4.1-Flash-1214 → -Ablit）。
+/// `tensor_template` 中的 `{layer}` 替换为层号、`{tensor}` 替换为 `tensors` 中的名字；
+/// 例如 `layers.{layer}.attn.wo_b.{tensor}` + `["mul1","suh","svh","trellis"]`。
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct ModelOverlaySpec {
+    /// 已下载完成的基座 model_id（`<data>/models/<base_model>/.done` + 权重文件齐全）
+    #[serde(default)]
+    pub base_model: String,
+    /// 替换张量来源仓库（公开整包仓库，`org/name`；不写仓库内路径）
+    #[serde(default)]
+    pub repo: String,
+    /// 来源仓库 revision（commit SHA）；空 = main
+    #[serde(default)]
+    pub revision: String,
+    /// 张量名模板：`{layer}` = 层号，`{tensor}` = `tensors` 中的后缀
+    #[serde(default)]
+    pub tensor_template: String,
+    /// 每层要替换的张量名后缀（同一层内可跨分片，按基座 index 定位）
+    #[serde(default)]
+    pub tensors: Vec<String>,
+    /// 替换层号闭区间（含首尾）
+    #[serde(default)]
+    pub layer_min: u32,
+    #[serde(default)]
+    pub layer_max: u32,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]

@@ -200,9 +200,15 @@ fn expand_shard_urls(url: &str) -> Vec<String> {
 
 /// 下载退出清理：移除 downloading_progress / downloading_phase / download_cancel 状态
 /// （URL 清单与 hfd.sh 仓库下载两条路径共用，函数返回时统一触发）
-struct DownloadCleanupGuard {
+pub(crate) struct DownloadCleanupGuard {
     h: Arc<Ctx>,
     id: String,
+}
+
+impl DownloadCleanupGuard {
+    pub(crate) fn new(h: Arc<Ctx>, id: String) -> Self {
+        Self { h, id }
+    }
 }
 
 impl Drop for DownloadCleanupGuard {
@@ -373,6 +379,36 @@ pub async fn download_model(
                     model_id
                 );
             }
+
+            // 叠加模型（model_overlay）：基座已下载完成时只复制基座副本 + Range 取回替换张量，
+            // 不重新下载整包；基座未就绪则明确报错，让用户先下载基座（不静默重下 199 GB）。
+            let overlay_spec = fetch_model_list()
+                .await
+                .ok()
+                .and_then(|models| models.into_iter().find(|m| m.model_id == model_id))
+                .and_then(|m| m.model_overlay);
+            if let Some(spec) = overlay_spec {
+                // 叠加分支提前失败（基座未就绪等）也要清掉本次已插入的取消标志 / 状态位。
+                let _guard = DownloadCleanupGuard::new(app.clone(), model_id.clone());
+                if !crate::pages::model_overlay::base_is_ready(&data_dir, &spec.base_model) {
+                    bail!(
+                        "模型 {} 需要复用基座模型 {}，但基座尚未下载完成或权重不完整。请先下载并完成基座模型 {}，再回来下载本模型。",
+                        model_id,
+                        spec.base_model.trim(),
+                        spec.base_model.trim()
+                    );
+                }
+                return crate::pages::model_overlay::download_overlay_model(
+                    app,
+                    &model_id,
+                    &model_dir,
+                    &data_dir,
+                    &spec,
+                    vllm_image,
+                    cancel_flag,
+                )
+                .await;
+            }
             return hfd_download_repos(&app, &model_id, repos, vllm_image, cancel_flag).await;
         }
         {
@@ -499,7 +535,7 @@ pub(crate) const PULL_IMAGE_PHASE: &str = "<pull-image>";
 /// （前端立即显示「已下载」+ 启动按钮可点）→ 进入镜像拉取阶段（downloading_phase 记
 /// `<pull-image>`，start_model 据此拒绝并发启动，避免与后台拉镜并发 docker pull）
 /// 并拉取 vLLM 镜像（镜像策略：内置 model.json 的 engine_image / vllm_image 字段唯一指定）。
-async fn finish_model_download(
+pub(crate) async fn finish_model_download(
     app: &Arc<Ctx>,
     model_id: &str,
     model_dir: &std::path::Path,

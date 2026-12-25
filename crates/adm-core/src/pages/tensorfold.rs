@@ -1994,7 +1994,7 @@ fn validate_weight_config(config_text: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn local_weights_complete(model_dir: &Path) -> bool {
+pub(crate) fn local_weights_complete(model_dir: &Path) -> bool {
     if !weight_missing(model_dir).is_empty() {
         return false;
     }
@@ -2149,7 +2149,7 @@ fn parse_df_avail_gib(out: &str) -> Option<f64> {
         .and_then(|v| v.parse::<f64>().ok())
 }
 
-fn disk_free_gib(path: &Path) -> f64 {
+pub(crate) fn disk_free_gib(path: &Path) -> f64 {
     let cmd = format!(
         "df -Pk {} 2>/dev/null | awk 'NR==2 {{printf \"%.1f\", $4/1048576}}'",
         sh_quote(&path.to_string_lossy())
@@ -6747,4 +6747,3 @@ mod tests {
         assert_eq!(eta_from_percent(started, 50), None); // elapsed < 1s 时不给估算
     }
 }
-

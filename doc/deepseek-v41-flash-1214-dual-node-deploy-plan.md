@@ -198,6 +198,30 @@ docker run --rm --entrypoint tf-dsv41 "tensorfold-dsv41:dsv41-mul1-tp2-$HASH" --
 
 `model_download_files` 只放主权重仓库（走现有 `download_model` → `<data>/models/<model_id>`）；Engram 由 `tensorfold_prepare` 单独下载。无 `hidden_in_list`；`vllm_flags` / `vllm_extra_mounts` 忽略。设置页「模型启动参数」的 `launch_params.port` / `launch_params.ctx_size` 优先于清单 `PORT` / `CONTEXT`（见 §4.2）。
 
+#### 4.1.1 叠加条目（`model_overlay`）
+
+同一 `engine: "tensorfold"` 还可声明「基座 + 替换张量」的独立模型（当前清单第二个条目 `DeepSeek-V4.1-Flash-1214-Ablit`）。它先要求基座 `DeepSeek-V4.1-Flash-1214` 已下载完成，随后只复制基座 26 个待改写分片、其余文件硬链接，并从公开整包仓库按 HTTP Range 取回替换张量（104 个 `attn.wo_b.*`，682,266,728 字节），不重下 199 GiB 整包；发布为独立 `<data>/models/<model_id>/` 后，启动/准备/看门狗沿用本节与非 TensorFold 无关的既有流程，路径、容器名、prepared 指纹、worker 目录名都按新的 `model_id` 生成。示例：
+
+```json
+{
+  "model_id": "DeepSeek-V4.1-Flash-1214-Ablit",
+  "model_download_files": ["zerozik/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw-Ablit"],
+  "model_overlay": {
+    "base_model": "DeepSeek-V4.1-Flash-1214",
+    "repo": "zerozik/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw-Ablit",
+    "revision": "d4c6d9e802c506488d9c10170fb90ef1b663979e",
+    "tensor_template": "layers.{layer}.attn.wo_b.{tensor}",
+    "tensors": ["mul1", "suh", "svh", "trellis"],
+    "layer_min": 10,
+    "layer_max": 35
+  },
+  "engine": "tensorfold",
+  "exclusive_group": "dsv41"
+}
+```
+
+`model_download_files` 在叠加条目中仅作条目标识（须为仓库条目 `org/name`），不会交给 hfd；`vllm_env` / `engine_image` 与基座相同时直接复用即可。**磁盘**：head 约 +121 GiB（26 片复制 120.47 GiB + 0.64 GiB 替换张量）；worker 的 prepare 仍会 rsync 完整 ~198 GiB 到自己 `model_dir/<model_id>`，两份模型并存时 worker 需再留 ~198 GiB。完整字段、Range 规划、`model_overlay.json`、验证与限制见 [`model-overlay.md`](model-overlay.md)。
+
 ### 4.2 `vllm_env` 可配置白名单（KEY=上游 `config.sh` 同名；缺省 = 内置默认）
 
 | KEY | 默认 | 校验 / 映射 |

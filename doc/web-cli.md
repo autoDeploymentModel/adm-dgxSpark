@@ -116,6 +116,7 @@ RPC 成功：`{"ok":true,"data":...}`；失败：`{"ok":false,"code":"...","erro
 - 日志：`<data>/logs/YYYY-MM-DD.jsonl`（一天一个文件，保留 7 天），统一 JSONL：`source=web|cli|docker|core` + `category` / `tag` / `model_id` / `stream` 分类；旧版 `.log` 只读兼容。设置页展示为格式化文本、导出 `.jsonl`；`adm logs --json` 输出原始 JSONL。格式与 jq 示例见 [`logging.md`](logging.md)。
 - 会话：`<data>/sessions.json`；pid：`<data>/adm.pid`
 - TensorFold：`<data>/tensorfold/{cache,state,refs,vision}/`（Engram 源/打包、运行时资产、prepared 指纹、rank-secret、seccomp、参考树；worker 侧为 `~/.cache/dsv41-tensorfold/` 与 `~/.local/state/dsv41-tensorfold/`）；主权重仍为 `<data>/models/<model_id>/`
+- 叠加模型：`<data>/models/<model_id>/model_overlay.json` 记录基座、来源 revision、替换张量与改写分片；下载中的暂存目录为 `<data>/.overlay-tmp/<model_id>/`（失败/取消自动清理，成功原子 rename）；未改写文件硬链接基座，删除基座不影响已发布的叠加模型
 
 ## 8. 排障
 
@@ -131,6 +132,7 @@ RPC 成功：`{"ok":true,"data":...}`；失败：`{"ok":false,"code":"...","erro
 | 多机模型提示「引擎进程正常退出（exit=0）」/「被信号终止」 | 多机前台 `docker exec` 退出不代表引擎退出；程序会探测 `/v1/models`，API 仍可用时保留容器与运行状态，不误报正常退出。若 API 也不可用，再按容器退出与日志尾部排查 |
 | 下载/启动请求超时 | 进度以 SSE 为准；反代需 `proxy_read_timeout 3600s` |
 | 下载报 403/429 或 `Download incomplete` | 已下载文件与 `.aria2` 控件保留。后端每 40 分钟断点重启 hfd 刷新 hf-mirror→Xet 的 1 小时临时签名（403），并以 `-x 4 -j 2` 降并发、失败退避重试（429）；仍失败时查看 `<data>/models/<id>/.hfd/download.log`，稍后重新点「下载」即可续传，勿手删已下文件/`.aria2` |
+| 叠加模型下载失败：提示「需要复用基座模型…」/「磁盘空间不足」/ Range 校验失败 | 先下载并完成基座 `DeepSeek-V4.1-Flash-1214`；叠加只复制 26 个分片（约 120.5 GiB）并须多留 4 GiB，下载前 head 可用空间至少约 125 GiB；来源固定到公开整包仓库 commit，若镜像滞后会逐请求回退源站；详见 [`model-overlay.md`](model-overlay.md) |
 | 数据目录属主错乱 | 不要用 root 跑服务；`sudo chown -R $USER <data>` |
 
 ## 9. 从桌面版迁移
@@ -139,7 +141,7 @@ RPC 成功：`{"ok":true,"data":...}`；失败：`{"ok":false,"code":"...","erro
 
 ## 10. TensorFold 双机（DeepSeek-V4.1-Flash-1214）
 
-适用：2× DGX Spark（128 GB，Linux），`model.json` 中 `engine: "tensorfold"` 的条目（`model_id: DeepSeek-V4.1-Flash-1214`，EXL3 mul1 · TP=2）。契约与实现细节见 [`deepseek-v41-flash-1214-dual-node-deploy-plan.md`](deepseek-v41-flash-1214-dual-node-deploy-plan.md)。
+适用：2× DGX Spark（128 GB，Linux），`model.json` 中 `engine: "tensorfold"` 的条目（`model_id: DeepSeek-V4.1-Flash-1214`，EXL3 mul1 · TP=2；以及叠加条目 `DeepSeek-V4.1-Flash-1214-Ablit`，复用基座权重、只追加 651 MB 替换张量，详见 [`model-overlay.md`](model-overlay.md)）。契约与实现细节见 [`deepseek-v41-flash-1214-dual-node-deploy-plan.md`](deepseek-v41-flash-1214-dual-node-deploy-plan.md)。
 
 1. **镜像（按清单 `engine_image` 拉取）**：内置 `model.json`（`doc/model.json`）的 `engine_image` 指向已推送 registry 的镜像（例如 `crpi-2210nfcb9oezh8zh.cn-shenzhen.personal.cr.aliyuncs.com/adm1/deepseekv41f-1214:20261218`）；本机缺失时点「启动」自动 `docker pull`（进度 `model-pull-progress`），随后自动 `docker save \| ssh docker load` 同步到 worker。如需自行构建镜像，仍可执行 `./scripts/docker/dsv41-tensorfold/build-image.sh`（默认上游 pin `v1.4.5`，当前产出 `tensorfold-dsv41:dsv41-mul1-tp2-b8fada8cbca9`；可 `--base` 换基础镜像前缀、`--save` 导出、`--tag` 自定义、`--push` 推送 registry），构建或重新推送后同步更新 `doc/model.json` 的 `engine_image` 并重新编译部署 `adm`（清单编译期嵌入二进制）；从旧 `v1214` 镜像升级时建议在无请求时段重建并重新点「启动」自动同步 worker 与重生成准备指纹。**旧 `v1214` 镜像缺少上游 0080 主机程序缓存上限修复，长时间长上下文会话会持续泄漏主机内存直至 rank 被终止，务必重建。**
 2. **双轨 RoCEv2 直连**：设置页「DGX直连配置」勾选「启用双轨 RoCEv2」（默认开启；主轨 `192.168.177.11/12`，第二轨默认 `192.168.178.11/12`），填好 A/B 密码后点「开始一键部署」。已部署单轨的机器可勾选保存后重新点一次一键部署幂等补配（写前自动备份 `/etc/netplan/40-cx7.yaml.adm-bak`，失败自动恢复）；关闭双轨仅配主轨。第二轨不可达时 TensorFold 自动降级单轨并记 WARN（不阻断，all-gather 约慢 1.8×）。

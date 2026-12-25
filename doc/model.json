@@ -248,5 +248,55 @@
         "support_reasoning": true,
         "support_images": true,
         "support_video": false
+    },
+    {
+        "model_id": "DeepSeek-V4.1-Flash-1214-Ablit",
+        "model_download_files": [
+            "zerozik/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw-Ablit"
+        ],
+        "model_overlay": {
+            "base_model": "DeepSeek-V4.1-Flash-1214",
+            "repo": "zerozik/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw-Ablit",
+            "revision": "d4c6d9e802c506488d9c10170fb90ef1b663979e",
+            "tensor_template": "layers.{layer}.attn.wo_b.{tensor}",
+            "tensors": [
+                "mul1",
+                "suh",
+                "svh",
+                "trellis"
+            ],
+            "layer_min": 10,
+            "layer_max": 35
+        },
+        "model_support_devices": [
+            "dgx-spark-128G"
+        ],
+        "engine": "tensorfold",
+        "engine_image": "crpi-2210nfcb9oezh8zh.cn-shenzhen.personal.cr.aliyuncs.com/adm1/deepseekv41f-1214:20261218",
+        "engine_ready_probe": true,
+        "engine_ready_path": "/v1/models",
+        "exclusive_group": "dsv41",
+        "vllm_env": [
+            "CONTEXT=1048576",
+            "POOL_TOKENS=1048576",
+            "PARALLEL=4",
+            "MAX_TOKENS=32768",
+            "THINKING=1",
+            "REASONING_EFFORT=high",
+            "DRAFTS=1",
+            "KV_SPLIT=0",
+            "EXPERT_TOPP=0.85",
+            "VISION=1",
+            "VISION_ON_WORKER=1",
+            "VISION_MAX_IMAGES=50",
+            "VISION_MAX_ROWS=40000"
+        ],
+        "model_size": "≈121 GB 增量（复用已下载基座；仅下载 651 MB 替换张量）",
+        "model_type": "文本/多模态（图像·视频输入）",
+        "model_description": "DeepSeek-V4.1-Flash-1214 去审查（abliterated）版：复用已下载基座，仅叠加 651 MB EXL3 attn.wo_b 替换张量（104 个 · L10–35），独立模型目录；需先下载基座。TensorFold 双机 TP=2 · 1M 上下文 / 4 并发",
+        "support_tools": true,
+        "support_reasoning": true,
+        "support_images": true,
+        "support_video": false
     }
 ]
