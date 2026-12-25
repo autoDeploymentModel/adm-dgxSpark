@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 一键安装 / 更新 adm-dgxSpark（仅支持 Ubuntu）
 #   sudo ./install.sh
-# 下载 GitHub 最新 release 二进制到 /usr/local/bin/adm（adm-dgxSpark 为兼容别名），
+# 下载 GitHub 最新 release 二进制到 /usr/local/bin/adm-dgxSpark，
 # 写入并启用 adm-dgxSpark.service（开机自启），启动后打印日志。
 # 重复执行会自动比对版本：有新版则替换二进制并重启服务。
 set -euo pipefail
@@ -12,8 +12,7 @@ RELEASES_URL="https://github.com/${REPO}/releases"
 DOWNLOAD_BASE="https://github.com/${REPO}/releases/download"
 SERVICE_NAME="adm-dgxSpark.service"
 UNIT_PATH="/etc/systemd/system/${SERVICE_NAME}"
-DEST="/usr/local/bin/adm"
-LEGACY_DEST="/usr/local/bin/adm-dgxSpark"
+DEST="/usr/local/bin/adm-dgxSpark"
 PORT=7788
 
 log() { echo ">>> $*"; }
@@ -136,9 +135,6 @@ log "下载地址：${ASSET_URL}"
 OLD_VER=""
 if [ -x "$DEST" ]; then
   OLD_VER="$("$DEST" version 2>/dev/null | awk '{print $2}' || true)"
-elif [ -x "$LEGACY_DEST" ] && [ ! -L "$LEGACY_DEST" ]; then
-  # 兼容旧版本：旧安装把真实二进制放在 adm-dgxSpark，本次升级改为 adm + 软链
-  OLD_VER="$("$LEGACY_DEST" version 2>/dev/null | awk '{print $2}' || true)"
 fi
 if [ -n "$OLD_VER" ]; then
   log "已安装版本：${OLD_VER}"
@@ -201,14 +197,6 @@ if [ "$NEED_INSTALL" -eq 1 ]; then
 else
   log "已是 ${NEW_VER}（最新），跳过下载"
 fi
-
-# 旧安装同版本跳过下载时：把真实文件 adm-dgxSpark 复制迁移为 adm
-if [ ! -x "$DEST" ] && [ -x "$LEGACY_DEST" ] && [ ! -L "$LEGACY_DEST" ]; then
-  log "迁移旧二进制：${LEGACY_DEST} -> ${DEST}"
-  cp -f "$LEGACY_DEST" "$DEST"
-fi
-# 兼容旧命令名：真实文件为 adm，adm-dgxSpark 软链指向它
-ln -sfn "$DEST" "$LEGACY_DEST"
 
 # ---------- systemd 服务 ----------
 cat > "${UNIT_PATH}.new" <<UNIT

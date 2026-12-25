@@ -51,12 +51,11 @@ jobs:
       - name: Package (tar.gz)
         run: |
           set -euo pipefail
-          BIN=target/${{ matrix.target }}/release/adm
+          BIN=target/${{ matrix.target }}/release/adm-dgxSpark
           strip "$BIN" || true
 
           mkdir -p dist/stage/usr/bin
-          cp "$BIN" dist/stage/usr/bin/adm
-          ln -s adm dist/stage/usr/bin/adm-dgxSpark
+          cp "$BIN" dist/stage/usr/bin/adm-dgxSpark
           tar -C dist/stage -czf "dist/adm-dgxSpark-aarch64-linux.tar.gz" usr
 
       - name: Upload artifacts

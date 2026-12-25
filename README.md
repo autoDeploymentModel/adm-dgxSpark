@@ -91,10 +91,10 @@ curl -fsSL -o install.sh https://raw.githubusercontent.com/autoDeploymentModel/a
 sudo bash install.sh
 ```
 
-脚本会解析 GitHub 最新 Release，下载 `adm-dgxSpark-aarch64-linux.tar.gz`，安装到 `/usr/local/bin/adm`（同时创建 `/usr/local/bin/adm-dgxSpark` 兼容软链），写入并启用开机自启的 `adm-dgxSpark.service`（`serve --host 0.0.0.0 --port 7788`），最后打印访问地址、token 路径与最近 60 行服务日志。
+脚本会解析 GitHub 最新 Release，下载 `adm-dgxSpark-aarch64-linux.tar.gz`，安装到 `/usr/local/bin/adm-dgxSpark`，写入并启用开机自启的 `adm-dgxSpark.service`（`serve --host 0.0.0.0 --port 7788`），最后打印访问地址、token 路径与最近 60 行服务日志。
 
 - **重复执行即升级** — 与已安装版本按 `sort -V` 比较，已是最新则跳过下载与重启。
-- **失败回滚** — 新二进制 `adm version` 校验不通过时自动还原旧版本。
+- **失败回滚** — 新二进制 `adm-dgxSpark version` 校验不通过时自动还原旧版本。
 - **运行用户** — 取执行 `sudo` 的用户，该用户需在 `docker` 组，否则容器 / 模型功能不可用（脚本会给出提示）。
 - **平台限制** — 仅支持 Ubuntu aarch64 + systemd；缺少 `curl` 时脚本会自动用 apt 安装。
 
@@ -102,7 +102,7 @@ sudo bash install.sh
 
 ### 手动安装
 
-从 [Releases](https://github.com/autoDeploymentModel/adm-dgxSpark/releases) 下载 `adm-dgxSpark-aarch64-linux.tar.gz`（Ubuntu arm64），解压到 `/` 即得 `/usr/bin/adm`（同时提供 `/usr/bin/adm-dgxSpark` 兼容软链）：
+从 [Releases](https://github.com/autoDeploymentModel/adm-dgxSpark/releases) 下载 `adm-dgxSpark-aarch64-linux.tar.gz`（Ubuntu arm64），解压到 `/` 即得 `/usr/bin/adm-dgxSpark`：
 
 ```bash
 sudo tar -xzf adm-dgxSpark-aarch64-linux.tar.gz -C /
@@ -111,27 +111,27 @@ sudo tar -xzf adm-dgxSpark-aarch64-linux.tar.gz -C /
 或从源码构建：
 
 ```bash
-cargo build --release -p adm-cli      # 产物 target/release/adm
+cargo build --release -p adm-cli      # 产物 target/release/adm-dgxSpark
 ```
 
 ### 启动
 
 ```bash
-adm                                    # 等价于 adm serve，默认 0.0.0.0:7788
-adm serve --port 7788 --open           # 指定端口并打开浏览器
-adm serve --no-auth                    # 仅限隔离内网：关闭鉴权
-adm token                              # 查看访问 token（首启自动生成）
+adm-dgxSpark                          # 等价于 adm-dgxSpark serve，默认 0.0.0.0:7788
+adm-dgxSpark serve --port 7788 --open # 指定端口并打开浏览器
+adm-dgxSpark serve --no-auth          # 仅限隔离内网：关闭鉴权
+adm-dgxSpark token                    # 查看访问 token（首启自动生成）
 ```
 
-浏览器打开 `http://<主机IP>:7788`，用上述 token 登录即可。`adm doctor` 可在启动前自检环境（docker / GPU / 端口 / 数据目录 / token 权限 / 残留容器）。
+浏览器打开 `http://<主机IP>:7788`，用上述 token 登录即可。`adm-dgxSpark doctor` 可在启动前自检环境（docker / GPU / 端口 / 数据目录 / token 权限 / 残留容器）。
 
 ### 以系统服务运行（Linux）
 
 一键安装脚本已包含 systemd 单元；手动安装时可自行生成：
 
 ```bash
-sudo adm service install           # 写入 /etc/systemd/system/adm.service
-sudo adm service install --print   # 只打印单元内容，不写文件
+sudo adm-dgxSpark service install           # 写入 /etc/systemd/system/adm.service
+sudo adm-dgxSpark service install --print   # 只打印单元内容，不写文件
 ```
 
 ### 典型使用流程
@@ -173,22 +173,22 @@ sudo adm service install --print   # 只打印单元内容，不写文件
 ## CLI 参考
 
 ```
-adm [serve] [--host <ADDR>] [--port <PORT>] [--web-dir <DIR>]
-    [--token <TOKEN>] [--no-auth] [--open] [--no-auto-permission]
-adm status [--json]                     运行态摘要（需服务已启动）
-adm model list [--json]                 列出本地模型
-adm model start <MODEL_ID> [--device <DEV>]  启动模型
-adm model stop                          停止当前模型
-adm model download <MODEL_ID>           下载模型
-adm model cancel <MODEL_ID>             取消下载
-adm config get [KEY]                    读取配置（缺省输出整份 JSON）
-adm config set KEY VALUE                修改配置项
-adm logs [--date YYYY-MM-DD] [-f] [--json]  查看运行日志（-f 持续输出；--json 原始 JSONL）
-adm doctor [--json]                     环境自检
-adm token [--rotate]                    查看 / 重新生成 token（重启后生效）
-adm service install [--print] [--user U]  安装 systemd 单元（Linux）
-adm service uninstall [--print]         卸载 systemd 单元
-adm version                             打印版本
+adm-dgxSpark [serve] [--host <ADDR>] [--port <PORT>] [--web-dir <DIR>]
+             [--token <TOKEN>] [--no-auth] [--open] [--no-auto-permission]
+adm-dgxSpark status [--json]                     运行态摘要（需服务已启动）
+adm-dgxSpark model list [--json]                 列出本地模型
+adm-dgxSpark model start <MODEL_ID> [--device <DEV>]  启动模型
+adm-dgxSpark model stop                          停止当前模型
+adm-dgxSpark model download <MODEL_ID>           下载模型
+adm-dgxSpark model cancel <MODEL_ID>             取消下载
+adm-dgxSpark config get [KEY]                    读取配置（缺省输出整份 JSON）
+adm-dgxSpark config set KEY VALUE                修改配置项
+adm-dgxSpark logs [--date YYYY-MM-DD] [-f] [--json]  查看运行日志（-f 持续输出；--json 原始 JSONL）
+adm-dgxSpark doctor [--json]                     环境自检
+adm-dgxSpark token [--rotate]                    查看 / 重新生成 token（重启后生效）
+adm-dgxSpark service install [--print] [--user U]  安装 systemd 单元（Linux）
+adm-dgxSpark service uninstall [--print]         卸载 systemd 单元
+adm-dgxSpark version                             打印版本
 ```
 
 `status` / `model` 需要服务已启动（自动发现端口并读取 `<data>/token`）；`config` / `logs` 在服务未启动时直接读本机文件。
@@ -219,7 +219,7 @@ crates/adm-core/     业务逻辑（docker / ssh / 下载 / 模型管理），�
   src/lifecycle.rs   退出清理（停容器 / 杀进程树）
   src/pages/         index / hardware / model_list / model_overlay / settings / dgx_deploy / comfyui
 crates/adm-server/   axum：静态资源、RPC、SSE、鉴权、test_ui 同源代理
-crates/adm-cli/      bin `adm`（clap；兼容命令 `adm-dgxSpark`）：serve / status / model / config / logs / doctor / token / service
+crates/adm-cli/      bin `adm-dgxSpark`（clap）：serve / status / model / config / logs / doctor / token / service
 web/                 前端源码（index.html + views/*.js + i18n.js + api.js + types.d.ts），编译期内嵌
 doc/                 规格与方案文档
 scripts/docker/      ComfyUI 镜像与权重脚本（不参与编译）
@@ -233,13 +233,13 @@ scripts/docker/      ComfyUI 镜像与权重脚本（不参与编译）
 - **Windows / 兜底**：可执行文件同目录
 - **覆盖**：设置环境变量 `ADM_DATA_DIR`
 
-日志按日期落盘为 **JSONL**：`logs/YYYY-MM-DD.jsonl`（Linux 在 `<data>/logs`，Windows 在 `%USERPROFILE%\.adm-be\logs`；一天一个文件，保留 7 天），每行一个 JSON 对象，`source=web|cli|docker|core`、`category` / `tag` / `model_id` / `stream` 等字段用于分类检索；面向用户的模型 / 容器输出同一份日志并经 SSE 推送。设置页「运行日志」可按日期查看（格式化文本）、导出 `.jsonl`、清除；CLI 用 `adm logs --json`。格式与 jq 示例见 [`doc/logging.md`](doc/logging.md)。
+日志按日期落盘为 **JSONL**：`logs/YYYY-MM-DD.jsonl`（Linux 在 `<data>/logs`，Windows 在 `%USERPROFILE%\.adm-be\logs`；一天一个文件，保留 7 天），每行一个 JSON 对象，`source=web|cli|docker|core`、`category` / `tag` / `model_id` / `stream` 等字段用于分类检索；面向用户的模型 / 容器输出同一份日志并经 SSE 推送。设置页「运行日志」可按日期查看（格式化文本）、导出 `.jsonl`、清除；CLI 用 `adm-dgxSpark logs --json`。格式与 jq 示例见 [`doc/logging.md`](doc/logging.md)。
 
 ## 开发与测试
 
 | 依赖 | 版本 | 用途 |
 | --- | --- | --- |
-| [Rust](https://www.rust-lang.org/tools/install) | stable | 编译 `adm` 单二进制 |
+| [Rust](https://www.rust-lang.org/tools/install) | stable | 编译 `adm-dgxSpark` 单二进制 |
 | [Node.js](https://nodejs.org/) | 22+ | 仅用于 `pnpm typecheck`（前端零构建） |
 | [pnpm](https://pnpm.io/) | 9+ | 包管理器（**不要用 npm / yarn**） |
 | Docker | 近期版本 | 全部推理引擎以容器运行 |
@@ -256,7 +256,7 @@ cargo build --release -p adm-cli
 
 ## 构建与发布
 
-CI 配置在 `.github/workflows/build.yml`：推送 `v*` 标签触发，Ubuntu arm64（`aarch64-unknown-linux-gnu`）测试、构建并发布 Release（`adm-dgxSpark-aarch64-linux.tar.gz`，内含 `/usr/bin/adm` 与 `/usr/bin/adm-dgxSpark` 兼容软链，不打 .deb）。仓库根目录的 `install.sh` 即以下载该产物并注册 systemd 服务的方式完成一键安装 / 升级。
+CI 配置在 `.github/workflows/build.yml`：推送 `v*` 标签触发，Ubuntu arm64（`aarch64-unknown-linux-gnu`）测试、构建并发布 Release（`adm-dgxSpark-aarch64-linux.tar.gz`，仅二进制）。仓库根目录的 `install.sh` 即以下载该产物并注册 systemd 服务的方式完成一键安装 / 升级。
 
 ```bash
 git tag v1.0.7

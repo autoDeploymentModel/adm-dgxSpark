@@ -227,7 +227,7 @@ adm version
   ADM-BE v1.0.7  监听 0.0.0.0:7788
   本机:   http://127.0.0.1:7788/?token=xxxx
   局域网: http://192.168.1.10:7788/
-  token:  <data>/token （adm token 可查看）
+  token:  <data>/token （adm-dgxSpark token 可查看）
   数据目录: <data>
   ```
 - 信号：`SIGINT`/`SIGTERM` → `cleanup_processes()`（停容器/杀进程树）→ `axum` graceful shutdown（10s 上限）→ 删除 pid 文件。
