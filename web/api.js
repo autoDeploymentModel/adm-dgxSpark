@@ -29,7 +29,7 @@ export async function invoke(cmd, args) {
       credentials: "same-origin",
     });
   } catch (e) {
-    throw apiError("无法连接服务器（请确认 adm serve 仍在运行）", "network");
+    throw apiError("无法连接服务器（请确认 adm-dgxSpark serve 仍在运行）", "network");
   }
 
   if (res.status === 401) {

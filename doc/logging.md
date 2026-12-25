@@ -12,7 +12,7 @@ ADM-BE 的 **web / cli / docker / core** 日志统一写入同一份按日 JSONL
 
 - 文件：`YYYY-MM-DD.jsonl`（本地日期；一天一个文件，**只追加**）
 - 保留：7 天，启动时清理更早文件
-- 旧版 `YYYY-MM-DD.log`（纯文本）保留只读兼容：设置页与 `adm logs` 仍可查看，但不再写入
+- 旧版 `YYYY-MM-DD.log`（纯文本）保留只读兼容：设置页与 `adm-dgxSpark logs` 仍可查看，但不再写入
 - 写入失败静默（日志不影响主流程）；每行一次 `write_all`，多线程/多进程（server + CLI）追加安全
 
 ## 2. 记录格式（schema v1）
@@ -47,10 +47,10 @@ ADM-BE 的 **web / cli / docker / core** 日志统一写入同一份按日 JSONL
 | source | 写入方 | 例子 |
 |---|---|---|
 | `web` | HTTP 服务（RPC 动作、登录、启停服务）与前端 `write_app_log` 上报 | `web rpc start_model -> HTTP 200`、`前端异常: ...` |
-| `cli` | `adm` 子命令（开始 / 退出） | `adm model.start 退出 code=0（812ms）` |
+| `cli` | `adm-dgxSpark` 子命令（开始 / 退出） | `adm model.start 退出 code=0（812ms）` |
 | `docker` | 容器 stdout/stderr、镜像拉取/构建、容器退出诊断 | `Uvicorn running on ...` |
 | `core` | 服务内部业务（下载、代理、权限、DGX、配置） | `代理地址 ... 无效，下载走直连` |
-| `legacy` | 旧版 `YYYY-MM-DD.log` 在 `read_log_raw` / `adm logs --json` / 导出时逐行转换而来（带 `"legacy":true`） | `{"ts":"...","level":"INFO","source":"legacy",...}` |
+| `legacy` | 旧版 `YYYY-MM-DD.log` 在 `read_log_raw` / `adm-dgxSpark logs --json` / 导出时逐行转换而来（带 `"legacy":true`） | `{"ts":"...","level":"INFO","source":"legacy",...}` |
 
 ### category
 
@@ -120,14 +120,14 @@ Docker 容器输出：
 
 | 场景 | 方式 |
 |---|---|
-| 人工查看（可读文本） | 设置 → 运行日志；`adm logs [--date D]` |
-| 持续跟踪 | `adm logs -f`（格式化）；`adm logs -f --json`（原始 JSONL） |
-| AI / 脚本 | 直接读 `<data>/logs/YYYY-MM-DD.jsonl`；或 `adm logs --json` |
+| 人工查看（可读文本） | 设置 → 运行日志；`adm-dgxSpark logs [--date D]` |
+| 持续跟踪 | `adm-dgxSpark logs -f`（格式化）；`adm-dgxSpark logs -f --json`（原始 JSONL） |
+| AI / 脚本 | 直接读 `<data>/logs/YYYY-MM-DD.jsonl`；或 `adm-dgxSpark logs --json` |
 | 页面导出 | 设置 → 运行日志 → 导出日志（`.jsonl`） |
 
-> `adm logs` / `version` 本身不再写日志，避免读取日志时不断新增记录、形成自反馈。
+> `adm-dgxSpark logs` / `version` 本身不再写日志，避免读取日志时不断新增记录、形成自反馈。
 
-> `read_log` RPC 默认返回格式化文本（设置页展示）；传 `format: "jsonl"` 返回原始逐行 JSON。旧版 `.log` 也会被转换为 JSONL（`source/category=legacy`、`legacy:true`），因此 `adm logs --json` 与导出的 `.jsonl` 始终可逐行解析。
+> `read_log` RPC 默认返回格式化文本（设置页展示）；传 `format: "jsonl"` 返回原始逐行 JSON。旧版 `.log` 也会被转换为 JSONL（`source/category=legacy`、`legacy:true`），因此 `adm-dgxSpark logs --json` 与导出的 `.jsonl` 始终可逐行解析。
 
 ## 6. jq 常用查询
 
@@ -157,4 +157,4 @@ jq -c 'select((.extra.duration_ms // 0) > 1000) | {ts,cmd:.extra.cmd,ms:.extra.d
 
 - **绝不记录** token、密码、SSH 凭据；RPC 只记录命令名/状态/耗时，不记录请求体。
 - 容器日志按行原样记录，可能包含模型路径、prompt 片段等；分享日志前请自行检查。
-- 单文件读取上限 2MB / 5000 行（UI 与 `adm logs`），完整历史以文件本身为准。
+- 单文件读取上限 2MB / 5000 行（UI 与 `adm-dgxSpark logs`），完整历史以文件本身为准。

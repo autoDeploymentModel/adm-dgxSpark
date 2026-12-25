@@ -1,4 +1,4 @@
-//! 与运行中的 `adm serve` 通信（自动发现端口 + Bearer token）。
+//! 与运行中的 `adm-dgxSpark serve` 通信（自动发现端口 + Bearer token）。
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -93,12 +93,12 @@ pub async fn require_server() -> Endpoint {
         Some(ep) => ep,
         None => {
             eprintln!(
-                "未检测到运行中的 adm 服务（{}）。请先执行 `adm serve` 或 `systemctl start adm`。",
+                "未检测到运行中的 adm-dgxSpark 服务（{}）。请先执行 `adm-dgxSpark serve` 或 `systemctl start adm`。",
                 data_dir().join("adm.pid").display()
             );
             adm_core::common::utils::logger::cli_event(
                 "ERROR",
-                "未检测到运行中的 adm 服务，命令中止",
+                "未检测到运行中的 adm-dgxSpark 服务，命令中止",
                 serde_json::json!({
                     "phase": "error",
                     "exit": 4,

@@ -201,21 +201,21 @@ data: {"modelId":"m","percent":42,"speed":1048576}
 ## 5. CLI 规格
 
 ```
-adm                                     # = adm serve
-adm serve [--host 0.0.0.0] [--port 7788] [--token <t>|--token-file <p>|--no-auth]
-          [--web-dir <dir>] [--open] [--no-auto-permission]
-adm status [--json]
-adm model list [--json] [--device <id>]
-adm model start <model_id> [--device <id>]
-adm model stop
-adm model download <model_id>
-adm model cancel <model_id>
-adm config get <key> | adm config set <key> <value>
-adm logs [--date YYYY-MM-DD] [-f] [--json]
-adm doctor [--json]
-adm token [--show|--rotate]
-adm service install [--user <u>] | uninstall      # 仅 Linux
-adm version
+adm-dgxSpark                            # = adm-dgxSpark serve
+adm-dgxSpark serve [--host 0.0.0.0] [--port 7788] [--token <t>|--token-file <p>|--no-auth]
+                   [--web-dir <dir>] [--open] [--no-auto-permission]
+adm-dgxSpark status [--json]
+adm-dgxSpark model list [--json] [--device <id>]
+adm-dgxSpark model start <model_id> [--device <id>]
+adm-dgxSpark model stop
+adm-dgxSpark model download <model_id>
+adm-dgxSpark model cancel <model_id>
+adm-dgxSpark config get <key> | adm-dgxSpark config set <key> <value>
+adm-dgxSpark logs [--date YYYY-MM-DD] [-f] [--json]
+adm-dgxSpark doctor [--json]
+adm-dgxSpark token [--show|--rotate]
+adm-dgxSpark service install [--user <u>] | uninstall      # 仅 Linux
+adm-dgxSpark version
 ```
 
 - 发现规则：读 `<data>/adm.pid`（JSON `{pid,host,port}`）→ 打 `GET /api/health`；可达则子命令**走 HTTP**（`Authorization: Bearer <token>`），否则进程内直调 core 函数并打印"未检测到运行中的服务"提示（`serve` 除外）。
@@ -400,9 +400,9 @@ export function onAuthLost(cb)                 // 401 时回调（用于弹登�
 
 1. 默认 `0.0.0.0:7788` + 强制 token（§4.5）；未认证请求对 `/api/*`（除 `/api/health`、`/api/auth/*`）一律 401，**静态资源也要求登录**（否则页面骨架暴露接口清单）。
 2. `/api/rpc/*` 不返回堆栈；`AppError` 文案保持现状（已含中文提示）。
-3. 启动横幅与 `adm doctor` 都提示："跨不可信网段请用 SSH 隧道或前置 TLS 反代"。
+3. 启动横幅与 `adm-dgxSpark doctor` 都提示："跨不可信网段请用 SSH 隧道或前置 TLS 反代"。
 4. pkexec 分支门控：`pkexec` 存在 **且**（`DISPLAY` 或 `WAYLAND_DISPLAY` 非空）才尝试；否则直接返回 `FALLBACK_TERMINAL|...`（沿用现有字符串协议，前端已能渲染命令）。
-5. 以 root 运行时：启动检查 `<data>` 属主，若与 `SUDO_USER` 不一致则告警（`adm doctor` 同项）。
+5. 以 root 运行时：启动检查 `<data>` 属主，若与 `SUDO_USER` 不一致则告警（`adm-dgxSpark doctor` 同项）。
 6. 数据文件权限：`token` `0600`、`sessions.json` `0600`、`config.json` 保持既有行为。
 
 ---
@@ -418,8 +418,8 @@ export function onAuthLost(cb)                 // 401 时回调（用于弹登�
 |---|---|---|---|
 | P0-1 | 建 workspace 与三 crate；`src-tauri/src/{pages,common,app_state.rs}` 迁入 `adm-core`；`src/` → `web/`；`src-tauri/ui/` → `crates/adm-server/ui/` | 根 `Cargo.toml`、`crates/*/Cargo.toml`、`jsconfig.json` | `cargo check -p adm-core` 通过（此时 core 仍带 tauri 依赖则先临时保留，P0-2 后移除） |
 | P0-2 | 去 Tauri：新增 `ctx.rs`，改造 60 处 `AppHandle`、45 处 `model_log`、`get_data_dir`；删除 `#[tauri::command]` 属性；`COMMANDS.md` 式注册表以 `rpc.rs` 为准 | `crates/adm-core/**` | `rg "tauri" crates/adm-core` 无输出；`cargo check -p adm-core` 通过；`cargo test -p adm-core` 通过（含 `multi_node_dist_init_port_normalized`） |
-| P0-3 | server 骨架：`/api/health`、静态资源、SPA 回退、`--web-dir`、`/api/rpc` 分发（先接 `load_settings`/`get_system_info`/`get_hardware_info` 三个，其余 501）、SSE hub、token+session+限速+Host 校验 | `crates/adm-server/**`、`crates/adm-cli/src/cmd/serve.rs` | `adm serve --no-auth` 后浏览器可打开首页、硬件栏有值、语言正常；`/api/rpc/start_model` 返回 501 |
-| P0-4 | 前端 transport：`web/api.js`、`index.html` 替换 invoke/listen、登录遮罩、页脚通道状态 | `web/api.js`、`web/index.html` | 浏览器登录（token 来自 `adm token`）后 `__adm_state` 正常；断网/重启服务后 SSE 自动重连 |
+| P0-3 | server 骨架：`/api/health`、静态资源、SPA 回退、`--web-dir`、`/api/rpc` 分发（先接 `load_settings`/`get_system_info`/`get_hardware_info` 三个，其余 501）、SSE hub、token+session+限速+Host 校验 | `crates/adm-server/**`、`crates/adm-cli/src/cmd/serve.rs` | `adm-dgxSpark serve --no-auth` 后浏览器可打开首页、硬件栏有值、语言正常；`/api/rpc/start_model` 返回 501 |
+| P0-4 | 前端 transport：`web/api.js`、`index.html` 替换 invoke/listen、登录遮罩、页脚通道状态 | `web/api.js`、`web/index.html` | 浏览器登录（token 来自 `adm-dgxSpark token`）后 `__adm_state` 正常；断网/重启服务后 SSE 自动重连 |
 
 ### P1 IPC 全量迁移（2–3 天）
 
@@ -450,8 +450,8 @@ export function onAuthLost(cb)                 // 401 时回调（用于弹登�
 
 | ID | 任务 | 判据 |
 |---|---|---|
-| P4-1 | clap 全量子命令 + pid/port 发现 + HTTP 客户端 + 退出码 | `adm status --json`、`adm model list`、`adm logs -f`、`adm config get/set` 正常；有/无服务两种路径都对 |
-| P4-2 | `adm doctor` + `adm token --rotate` + `adm service install`（systemd 单元模板） | `doctor` 能报出 docker 权限/端口/属主问题；`systemctl restart adm` 后会话仍有效（除 rotate 后） |
+| P4-1 | clap 全量子命令 + pid/port 发现 + HTTP 客户端 + 退出码 | `adm-dgxSpark status --json`、`adm-dgxSpark model list`、`adm-dgxSpark logs -f`、`adm-dgxSpark config get/set` 正常；有/无服务两种路径都对 |
+| P4-2 | `adm-dgxSpark doctor` + `adm-dgxSpark token --rotate` + `adm-dgxSpark service install`（systemd 单元模板） | `doctor` 能报出 docker 权限/端口/属主问题；`systemctl restart adm` 后会话仍有效（除 rotate 后） |
 
 ### P5 打包 / CI / 文档（1 天）
 
@@ -466,8 +466,8 @@ export function onAuthLost(cb)                 // 401 时回调（用于弹登�
 ## 10. 验收清单（P5 必过）
 
 启动 / 运维
-- [ ] `adm serve` 启动横幅含本机与局域网 URL；`Ctrl+C` 后容器清理、pid 删除
-- [ ] 端口占用 → 退出码 3；`adm status/logs/doctor` 正常
+- [ ] `adm-dgxSpark serve` 启动横幅含本机与局域网 URL；`Ctrl+C` 后容器清理、pid 删除
+- [ ] 端口占用 → 退出码 3；`adm-dgxSpark status/logs/doctor` 正常
 - [ ] 默认 `0.0.0.0` 下局域网另一台机器能登录；错 token 5 次触发 429
 - [ ] `--host 127.0.0.1` 外部不可达；`--no-auth` 有警告；`ADM_DATA_DIR` 生效
 
@@ -546,8 +546,8 @@ export function onAuthLost(cb)                 // 401 时回调（用于弹登�
 
 P0 验证结果（Windows / debug 构建）：
 - `cargo check --workspace` 通过；`cargo test -p adm-core` 23 passed；`pnpm typecheck` 通过
-- `adm serve --no-auth`：`/api/health` 200、`get_system_info` / `get_hardware_info` / `load_settings` 200、未迁移命令 501、`/` 200
-- `adm serve`（默认鉴权）：未登录 `GET /` 返回登录页、RPC 401；token 登录 200 + Set-Cookie；带 cookie 后 RPC 与首页 200；连错 5 次 429
+- `adm-dgxSpark serve --no-auth`：`/api/health` 200、`get_system_info` / `get_hardware_info` / `load_settings` 200、未迁移命令 501、`/` 200
+- `adm-dgxSpark serve`（默认鉴权）：未登录 `GET /` 返回登录页、RPC 401；token 登录 200 + Set-Cookie；带 cookie 后 RPC 与首页 200；连错 5 次 429
 - SSE `/api/events` 200 `text/event-stream`；静态资源 `/api.js`、`/views/*.js` 200
 
 ### 14.2 与正文的偏差（已生效，后续以此为准）
@@ -562,7 +562,7 @@ P0 验证结果（Windows / debug 构建）：
 8. CLI 的 HTTP 客户端改为 `reqwest::Client`（async）：blocking 版本在 tokio 运行时内会 panic（Cannot drop a runtime in a blocking context）。
 9. 构建目录迁回默认 `target/`；`src-tauri/`、`.cargo/config.toml`、`scripts/sign-windows.ps1`、`scripts/generate-icons.py` 已删除。
 10. 「设置 → 运行日志」实时刷新：面板可见时前端才订阅 `model-log`（离开面板退订），且用 `api.js` 新增的 `listenIsolated` **单开一条 SSE**，不重建主连接 topics，避免切换日志页时重连丢 `model-started`/`model-stopped`；事件只作刷新信号，内容仍从日志文件读取，另保留 2s 轮询兜底只落盘不 emit 的日志（设置保存 / Docker 操作等）。当天日志文件尚未生成时轮询不停，文件出现后自动切入；`logger::read_log` 只读文件尾部（最多 2MB / 5000 行），避免高频刷新整文件读入内存。
-11. **统一 JSONL 运行日志**（替代原纯文本 `YYYY-MM-DD.log`）：web / cli / docker / core 全部写入 `<data>/logs/YYYY-MM-DD.jsonl`，每行一个带 `source` / `category` / `tag` / `model_id` / `stream` / `extra` 的 JSON（schema 见 `doc/logging.md`）；旧 `.log` 只读兼容（raw/导出时逐行转换为 JSONL，`source/category=legacy`）。Web：RPC 写操作与错误、登录/退出、服务启停、前端异常上报；CLI：每条命令 start/end（`logs` / `version` 除外，避免日志读取自反馈）；Docker：容器 stdout/stderr、镜像操作、容器退出诊断（不再单独写 `model_exit_*.log` / 多机 `adm_*_rank_0.log`）。设置页仍展示格式化文本，导出改为 `.jsonl`；`adm logs --json` 输出原始 JSONL。
+11. **统一 JSONL 运行日志**（替代原纯文本 `YYYY-MM-DD.log`）：web / cli / docker / core 全部写入 `<data>/logs/YYYY-MM-DD.jsonl`，每行一个带 `source` / `category` / `tag` / `model_id` / `stream` / `extra` 的 JSON（schema 见 `doc/logging.md`）；旧 `.log` 只读兼容（raw/导出时逐行转换为 JSONL，`source/category=legacy`）。Web：RPC 写操作与错误、登录/退出、服务启停、前端异常上报；CLI：每条命令 start/end（`logs` / `version` 除外，避免日志读取自反馈）；Docker：容器 stdout/stderr、镜像操作、容器退出诊断（不再单独写 `model_exit_*.log` / 多机 `adm_*_rank_0.log`）。设置页仍展示格式化文本，导出改为 `.jsonl`；`adm-dgxSpark logs --json` 输出原始 JSONL。
 12. **模型清单内置**（替代原远程拉取）：`pages/model_list.rs::fetch_model_list` 改为解析 `include_str!("../../../../doc/model.json")` 的内置拷贝，运行期不再请求 `https://adm.tuduoduo.top/b/model.json`；首页列表与启动/下载配置均以二进制内置清单为唯一权威源，更新清单需改 `doc/model.json` 并重新编译。
 13. **模型叠加层（`model_overlay`，2026-12-24）**：模型清单条目可带 `model_overlay`（`base_model` / `repo` / `revision` / `tensor_template` / `tensors` / `layer_min` / `layer_max`）；`download_model` 的仓库分支命中后不走 hfd，改由 `pages/model_overlay.rs` 组装「基座副本 + Range 取回的替换张量」到独立 `<data>/models/<model_id>`（未改写文件硬链接基座、26 个分片复制后按基座 `data_offsets` 原地写入、`model_overlay.json` 审计、成功后才 `.done` 并拉镜像），详情见 [`model-overlay.md`](model-overlay.md)。不新增 RPC / 事件名；`model_download_files` 仍必填且为仓库条目；`tensorfold_prepare` 按新 `model_id` 自己的目录与 prepared 缓存走既有流程（worker 仍 rsync 完整副本）。`model_list::download_model` 的叠加分支、`pages/mod.rs` 注册、`tensorfold::{local_weights_complete,disk_free_gib}` 可见性放宽属该功能；其余 12 条不变。
 

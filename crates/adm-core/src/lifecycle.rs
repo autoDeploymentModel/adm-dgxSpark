@@ -28,7 +28,7 @@ pub fn cleanup_processes(ctx: &Ctx) {
             "INFO",
             "MODEL",
             &format!(
-                "ADM 退出：按设计停止模型容器 {}（模型不会在 ADM 之外继续运行）；如需常驻请用 systemd 托管 adm serve",
+                "ADM 退出：按设计停止模型容器 {}（模型不会在 ADM 之外继续运行）；如需常驻请用 systemd 托管 adm-dgxSpark serve",
                 container
             ),
         );

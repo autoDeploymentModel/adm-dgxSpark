@@ -4097,7 +4097,7 @@ async fn start_multi_node(
     let container_base_clone = container_base.clone();
 
     // 提示日志统一入口
-    crate::common::utils::logger::model_log(app, model_id, "INFO", "MODEL", &format!("[多机] {} 容器日志统一写入按日运行日志（设置 → 运行日志 / adm logs）", engine_display), "stdout");
+    crate::common::utils::logger::model_log(app, model_id, "INFO", "MODEL", &format!("[多机] {} 容器日志统一写入按日运行日志（设置 → 运行日志 / adm-dgxSpark logs）", engine_display), "stdout");
 
     std::thread::spawn(move || {
         let stdout_handle = if let Some(stdout) = child.stdout.take() {

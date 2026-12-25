@@ -338,7 +338,7 @@ fn read_tail_file(path: &Path) -> Result<String, AppError> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// 读取日志并格式化为旧版 `[时间] [级别] [标签] 内容` 文本（设置页展示 / `adm logs`）
+/// 读取日志并格式化为旧版 `[时间] [级别] [标签] 内容` 文本（设置页展示 / `adm-dgxSpark logs`）
 pub fn read_log(date: &str) -> Result<String, AppError> {
     let jsonl = log_path(date)?;
     if jsonl.exists() {
@@ -408,7 +408,7 @@ fn legacy_text_to_jsonl(date: &str, text: &str) -> String {
     out
 }
 
-/// 读取原始日志（JSONL 文件保持逐行 JSON；用于导出 / `adm logs --json` / AI 分析）
+/// 读取原始日志（JSONL 文件保持逐行 JSON；用于导出 / `adm-dgxSpark logs --json` / AI 分析）
 pub fn read_log_raw(date: &str) -> Result<String, AppError> {
     let jsonl = log_path(date)?;
     if jsonl.exists() {

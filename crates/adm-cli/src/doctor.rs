@@ -1,4 +1,4 @@
-//! `adm doctor`：本机环境自检（docker / GPU / 端口 / 数据目录 / token 权限 / 残留容器）。
+//! `adm-dgxSpark doctor`：本机环境自检（docker / GPU / 端口 / 数据目录 / token 权限 / 残留容器）。
 
 use std::process::Command;
 

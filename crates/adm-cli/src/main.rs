@@ -212,7 +212,7 @@ fn main() {
 
     let command = cli.cmd.unwrap_or(Cmd::Serve(ServeArgs::default()));
     let (label, model_id) = cmd_meta(&command);
-    // 读取日志本身不再写日志，避免 `adm logs` 输出混入自己的调用记录
+    // 读取日志本身不再写日志，避免 `adm-dgxSpark logs` 输出混入自己的调用记录
     let log_cli = !matches!(label, "logs" | "version");
     if log_cli {
         adm_core::common::utils::logger::cli_event(
@@ -533,7 +533,7 @@ async fn logs(args: LogsArgs) -> i32 {
     }
 }
 
-/// `adm logs` 单行输出：JSONL 默认转旧版可读文本；`--json` 原样输出合法 JSON 行
+/// `adm-dgxSpark logs` 单行输出：JSONL 默认转旧版可读文本；`--json` 原样输出合法 JSON 行
 fn print_log_line(line: &str, raw_json: bool) {
     if raw_json {
         if serde_json::from_str::<Value>(line).is_ok() {

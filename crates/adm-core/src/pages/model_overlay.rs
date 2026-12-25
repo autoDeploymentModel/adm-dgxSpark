@@ -16,7 +16,7 @@
 //! 取回范围按张量名从远端 safetensors 头解析得到（不假设与基座布局相同）；每层 4 个张量
 //! 共 104 次 Range 请求（每个 4 B / 10 KB / 16 KB / 25 MiB），不下载整包。
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -1139,6 +1139,7 @@ async fn build_overlay_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_dir(tag: &str) -> PathBuf {
