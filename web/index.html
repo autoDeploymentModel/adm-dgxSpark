@@ -358,6 +358,7 @@
       localModels: [],
       partFiles: {},
       downloadingModels: {},
+      downloadingDetail: {},
       modelList: [],
       modelTypes: [],
       currentTypeFilter: "all",
@@ -619,10 +620,13 @@
           switch (ev) {
             case "download-progress": {
               st.downloadingModels[mid] = p.progress;
+              st.downloadingDetail = st.downloadingDetail || {};
+              if (p.file) st.downloadingDetail[mid] = String(p.file);
               break;
             }
             case "download-complete": {
               delete st.downloadingModels[mid];
+              if (st.downloadingDetail) delete st.downloadingDetail[mid];
               if (p.all) {
                 // 多文件目录模型全部完成
                 var model = (st.modelList || []).find(function(m) { return m.model_id === mid; });
@@ -647,10 +651,12 @@
             }
             case "download-cancelled": {
               delete st.downloadingModels[mid];
+              if (st.downloadingDetail) delete st.downloadingDetail[mid];
               break;
             }
             case "download-error": {
               delete st.downloadingModels[mid];
+              if (st.downloadingDetail) delete st.downloadingDetail[mid];
               break;
             }
             case "model-pull-progress": {

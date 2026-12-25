@@ -761,6 +761,31 @@ impl ProgressMeter {
     }
 }
 
+/// 叠加层分阶段提示：更新 `downloading_phase` 并发出带当前百分比的 `download-progress`
+/// （`file` = 当前动作；规划阶段尚无字节进度，用于卡片显示“正在干什么”）。
+fn emit_overlay_stage(app: &Arc<Ctx>, model_id: &str, stage: &str) {
+    let pct = app
+        .st()
+        .downloading_progress
+        .lock()
+        .ok()
+        .and_then(|m| m.get(model_id).copied())
+        .unwrap_or(0);
+    if let Ok(mut map) = app.st().downloading_phase.lock() {
+        map.insert(model_id.to_string(), stage.to_string());
+    }
+    app.emit(
+        "download-progress",
+        json!({
+            "model_id": model_id,
+            "progress": pct,
+            "file": stage,
+            "type": "model",
+        }),
+    )
+    .ok();
+}
+
 /// 复制失败/取消时自动清理暂存目录；成功 rename 前调用 `disarm()`。
 struct StagingGuard {
     path: PathBuf,
@@ -871,20 +896,13 @@ async fn build_overlay_file(
             .push(name.clone());
     }
 
-    // 进度初始化：此时总字节数未知，先发 0%。
+    // 进度初始化：此时总字节数未知，先发 0% 与当前阶段。
     app.st()
         .downloading_progress
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(model_id.to_string(), 0u8);
-    if let Ok(mut map) = app.st().downloading_phase.lock() {
-        map.insert(model_id.to_string(), "叠加层准备".to_string());
-    }
-    app.emit(
-        "download-progress",
-        json!({ "model_id": model_id, "progress": 0u8, "file": "叠加层准备", "type": "model" }),
-    )
-    .ok();
+    emit_overlay_stage(app, model_id, "规划叠加层：检查待改写分片");
 
     // ===== 规划：读基座头 + 远端头，计算每张量的读写 offset =====
     let mut plans: Vec<ShardPlan> = Vec::with_capacity(by_shard.len());
@@ -895,8 +913,28 @@ async fn build_overlay_file(
             return Err(cancelled_error());
         }
         let base_path = base_dir.join(shard);
+        emit_overlay_stage(
+            app,
+            model_id,
+            &format!(
+                "规划叠加层 {}/{}：检查基座分片 {}",
+                idx + 1,
+                by_shard.len(),
+                shard
+            ),
+        );
         let (base_hdr, base_size) = read_local_header(&base_path)
             .map_err(|e| AppError::msg(format!("读取基座分片 {} 失败: {}", shard, e)))?;
+        emit_overlay_stage(
+            app,
+            model_id,
+            &format!(
+                "规划叠加层 {}/{}：读取来源分片头 {}",
+                idx + 1,
+                by_shard.len(),
+                shard
+            ),
+        );
         let (src_hdr, src_total) =
             fetch_remote_header(&http.client, prefixes, shard, cancel).await?;
         let mut patches = Vec::with_capacity(tensor_names.len());
@@ -962,7 +1000,7 @@ async fn build_overlay_file(
     }
 
     let mut meter = ProgressMeter::new(app.clone(), model_id, total);
-    meter.set_file("叠加层准备");
+    meter.set_file("创建叠加层暂存目录");
     meter.emit(true);
 
     // ===== 暂存目录：先写入，成功后整体 rename 到 model_dir =====
@@ -989,6 +1027,8 @@ async fn build_overlay_file(
     let mut base_files: Vec<String> = Vec::new();
     collect_relative_files(&base_dir, &base_dir, &mut base_files)?;
     base_files.sort();
+    meter.set_file("硬链接基座未改写文件");
+    meter.emit(true);
     for rel in &base_files {
         if skip_base_file(rel) || rewritten.contains(rel.as_str()) {
             continue;
@@ -1014,12 +1054,13 @@ async fn build_overlay_file(
                     ),
                 );
                 meter.add_total(size);
-                copy_file_with_progress(&src, &dst, cancel, &mut meter, rel).await?;
+                let label = format!("复制基座文件：{}", rel);
+                copy_file_with_progress(&src, &dst, cancel, &mut meter, &label).await?;
             }
         }
     }
 
-    for plan in &plans {
+    for (idx, plan) in plans.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             return Err(cancelled_error());
         }
@@ -1029,10 +1070,17 @@ async fn build_overlay_file(
                 .await
                 .map_err(|e| format!("创建目录 {} 失败: {}", parent.display(), e))?;
         }
-        copy_file_with_progress(&plan.base_path, &dst, cancel, &mut meter, &plan.shard).await?;
+        let label = format!(
+            "复制叠加分片 {}/{}：{}",
+            idx + 1,
+            plans.len(),
+            plan.shard
+        );
+        copy_file_with_progress(&plan.base_path, &dst, cancel, &mut meter, &label).await?;
     }
 
     // ===== 2) Range 取替换张量并写入副本 =====
+    let mut tensor_idx: usize = 0;
     for plan in &plans {
         let dst = staging_dir.join(&plan.shard);
         let mut file = tokio::fs::OpenOptions::new()
@@ -1044,7 +1092,15 @@ async fn build_overlay_file(
             if cancel.load(Ordering::Relaxed) {
                 return Err(cancelled_error());
             }
-            meter.set_file(&plan.shard);
+            tensor_idx += 1;
+            // 先发当前张量再发起 Range：25 MiB 张量取回期间卡片能看到正在写哪个张量。
+            meter.set_file(&format!(
+                "写入替换张量 {}/{}：{}",
+                tensor_idx,
+                names.len(),
+                patch.tensor
+            ));
+            meter.emit(true);
             let end = patch
                 .src_offset
                 .checked_add(patch.len)
@@ -1084,6 +1140,8 @@ async fn build_overlay_file(
     }
 
     // ===== 3) 审计元数据 + 原子发布 =====
+    meter.set_file("写入叠加元数据并发布模型目录");
+    meter.emit(true);
     let mut rewritten_list: Vec<&str> = rewritten.iter().copied().collect();
     rewritten_list.sort();
     let meta = json!({
@@ -1116,6 +1174,7 @@ async fn build_overlay_file(
         .await
         .map_err(|e| format!("发布叠加模型目录失败: {}", e))?;
     staging_guard.disarm();
+    meter.set_file("叠加层写入完成，拉取引擎镜像");
     meter.finish();
     // 尽力清掉空的暂存根目录（失败不影响结果）。
     let _ = std::fs::remove_dir(&staging_root);

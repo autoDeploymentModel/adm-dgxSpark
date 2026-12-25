@@ -70,6 +70,8 @@ declare global {
       localModels: any[];
       partFiles: Record<string, any>;
       downloadingModels: Record<string, any>;
+      /** 下载中当前阶段 / 动作（download-progress.file，如叠加层规划 i/N、当前分片或张量） */
+      downloadingDetail?: Record<string, string>;
       modelList: any[];
       preprocessUnused?: never;
       /** TensorFold 每条目的 tensorfold_setup_status 缓存（model_id → status） */

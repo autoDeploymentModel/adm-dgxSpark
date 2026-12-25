@@ -47,6 +47,7 @@
 
 - 条目仍必须有非空的 `model_download_files`，且为仓库条目（`org/name` 两段；与前端 `isHfRepoId` / `isModelDownloaded` 的既有判定兼容）。**有 `model_overlay` 时该仓库不会交给 hfd 下载**，只用于模型条目的正常展示与显隐；若清单把 `model_download_files` 写成 URL 或第三段通配，会走普通下载路径 / 被前端视作 URL。
 - `model_overlay` 不新增 HTTP 命令、不新增 SSE 事件名；下载进度沿用 `download-progress` / `download-complete` / `download-cancelled`，拉镜像沿用 `model-pull-progress`。
+- 下载中卡片在「停止下载 N%」下方显示 `download-progress.file` 的当前阶段文案：`规划叠加层 i/26：检查基座分片 …` / `规划叠加层 i/26：读取来源分片头 …`（此时百分比仍为 0%，尚无字节进度）→ `复制叠加分片 i/26：…` → `写入替换张量 k/104：…` → `叠加层写入完成，拉取引擎镜像`；`downloading_phase` 同步记录同一文案，刷新/切页后经 `get_downloading_phases` 恢复显示。
 - 启动、准备、看门狗、删除均为现有 `engine=tensorfold` 流程，路径按新的 `model_id` 生成（`<data>/models/<model_id>`、`prepared-<model_id>`、`assets-<model_id>-ctx<CONTEXT>`…）。
 
 ## 3. 下载流程

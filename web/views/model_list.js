@@ -182,6 +182,16 @@ const template = `
     word-break: break-word;
   }
 
+  .card-download-detail {
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--c-text-2);
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
   .grid-message {
     grid-column: 1 / -1;
     text-align: center;
@@ -502,6 +512,7 @@ let unlisteners = []; // kept for compat, no longer used (events handled globall
 const invoke = () => window.__adm_invoke;
 const listen = () => window.__adm_listen;
 const S = () => window.__adm_state;
+const PULL_IMAGE_PHASE = "<pull-image>";
 
 function formatBytes(bytes) {
   if (bytes === 0) return "0 B";
@@ -664,6 +675,9 @@ function renderModelTable() {
 
     const partSize = st.partFiles[model.model_id];
     const downloadingProgress = st.downloadingModels[model.model_id];
+    const downloadDetail = downloadingProgress !== undefined
+      ? formatDownloadDetail((st.downloadingDetail || {})[model.model_id] || "")
+      : "";
     const safeModelId = escapeHtml(model.model_id);
     const modelFilesAttr = model.model_download_files && model.model_download_files.length > 0
       ? ' data-model-files="' + escapeHtml(JSON.stringify(model.model_download_files)) + '"'
@@ -736,6 +750,7 @@ function renderModelTable() {
       '<div class="card-meta">' + escapeHtml(model.model_type || '-') + ' · ' + escapeHtml(model.model_size) + engineLabel + '</div>' +
       featuresHtml +
       startStatusBlockHtml +
+      '<div class="card-download-detail" data-download-detail="' + safeModelId + '" style="display:' + (downloadDetail ? 'block' : 'none') + ';">' + escapeHtml(downloadDetail) + '</div>' +
       '<div class="card-actions">' + downloadBtnHtml + actionsHtml + '</div>' +
       '<div class="card-progress" data-progress-wrap="' + safeModelId + '" style="display:' + (progressVisible ? 'block' : 'none') + ';">' +
         '<div class="card-progress-fill" data-progress-bar="' + safeModelId + '" style="width:' + progressValue + '%;"></div>' +
@@ -824,6 +839,7 @@ async function handleDownload(btn) {
       renderModelTable();
     } else {
       delete S().downloadingModels[modelId];
+      if (S().downloadingDetail) delete S().downloadingDetail[modelId];
       // 下载中断（hfd 未完成等）保留已下文件：重扫 .part 并提示可续传，避免误以为要从头下
       try {
         const parts = await invoke()("scan_part_files");
@@ -852,6 +868,7 @@ async function handleCancelDownload(modelId) {
     // 后端无正在进行的下载 → 幽灵状态：清掉下载中标记并重渲染（按钮回到 下载/继续下载）
     if (String(e).indexOf("没有正在进行的下载") !== -1) {
       delete S().downloadingModels[modelId];
+      if (S().downloadingDetail) delete S().downloadingDetail[modelId];
       renderModelTable();
     } else {
       showToast(_t("停止下载失败: ") + e);
@@ -1117,6 +1134,21 @@ function updateProgressBar(modelId, progress) {
   if (wrap) wrap.style.display = "block";
   const bar = document.querySelector('[data-progress-bar="' + modelId + '"]');
   if (bar) bar.style.width = progress + "%";
+}
+
+// 下载中「当前在干什么」：取 download-progress.file（当前规划阶段/分片/张量），
+// 单独拉镜阶段（downloading_phase=<pull-image>）转成可读文本。
+function formatDownloadDetail(detail) {
+  if (!detail) return "";
+  return detail === PULL_IMAGE_PHASE ? _t("拉取引擎镜像...") : String(detail);
+}
+
+function updateDownloadDetail(modelId, detail) {
+  const el = document.querySelector('[data-download-detail="' + modelId + '"]');
+  if (!el) return;
+  const text = formatDownloadDetail(detail);
+  el.textContent = text;
+  el.style.display = text ? "block" : "none";
 }
 
 // 字节/秒 → 可读速度：>=1MB/s 显示 MB/s，否则显示 KB/s（如 100KB/s）
@@ -1407,6 +1439,7 @@ async function handleTauriEvent(type, payload) {
         btn.textContent = _t("停止下载") + " " + progress + "%" + speedText;
       }
       updateProgressBar(model_id, progress);
+      if (payload && payload.file) updateDownloadDetail(model_id, payload.file);
       const activeId = tfActiveModelId();
       if (activeId && model_id === activeId) {
         const v = (S().startViews || {})[model_id] || null;
@@ -1581,6 +1614,7 @@ async function init() {
   st.localModels = st.localModels || [];
   st.partFiles = st.partFiles || {};
   st.downloadingModels = st.downloadingModels || {};
+  if (!st.downloadingDetail) st.downloadingDetail = {};
   st.modelList = st.modelList || [];
   if (!st.tensorfoldStatus) st.tensorfoldStatus = {};
   if (!st.startStatusText) st.startStatusText = {};
@@ -1614,12 +1648,13 @@ async function init() {
   }
 
   // 互不依赖的接口并发：避免串行等待
-  const [localR, partsR, dlR, statusR, listR] = await Promise.allSettled([
+  const [localR, partsR, dlR, statusR, listR, phasesR] = await Promise.allSettled([
     invoke()("scan_local_models"),
     invoke()("scan_part_files"),
     invoke()("get_downloading_models"),
     invoke()("get_model_status"),
-    invoke()("fetch_model_list")
+    invoke()("fetch_model_list"),
+    invoke()("get_downloading_phases")
   ]);
 
   if (localR.status === "fulfilled") {
@@ -1641,6 +1676,11 @@ async function init() {
   } else {
     st.downloadingModels = {};
     console.error("获取正在下载的模型失败:", dlR.reason);
+  }
+
+  // 切页/刷新后恢复「当前在干什么」阶段文案（与 download-progress.file 同源）
+  if (phasesR.status === "fulfilled" && phasesR.value) {
+    st.downloadingDetail = phasesR.value;
   }
 
   if (statusR.status === "fulfilled") {
