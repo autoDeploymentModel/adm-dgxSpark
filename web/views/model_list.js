@@ -416,6 +416,20 @@ const template = `
     max-width: 400px;
   }
 
+  .save-toast {
+    position: fixed;
+    top: 20px;
+    right: 20px;
+    background: #2e7d32;
+    color: #fff;
+    padding: 12px 20px;
+    border-radius: 8px;
+    font-size: 13px;
+    z-index: 1000;
+    animation: slideIn 0.3s ease;
+    max-width: 400px;
+  }
+
   @keyframes slideIn {
     from { transform: translateX(100%); opacity: 0; }
     to { transform: translateX(0); opacity: 1; }
@@ -573,11 +587,12 @@ function isModelDownloaded(modelId) {
   return true;
 }
 
-function showToast(message) {
-  const existing = document.querySelector(".error-toast");
+function showToast(message, isError) {
+  const existing = document.querySelector(".save-toast, .error-toast");
   if (existing) existing.remove();
   const toast = document.createElement("div");
-  toast.className = "error-toast";
+  // 默认按错误样式（既有调用均为失败提示）；成功类提示显式传 false
+  toast.className = isError === false ? "save-toast" : "error-toast";
   toast.textContent = message;
   document.body.appendChild(toast);
   setTimeout(() => toast.remove(), 10000);
@@ -1108,7 +1123,7 @@ function goModel(modelId) {
 
 function showDeleteConfirm(modelId) {
   const modal = document.getElementById("delete-modal");
-  document.getElementById("delete-modal-msg").textContent = _t("确定要删除模型 \"") + modelId + _t("\" 吗？删除后无法恢复。");
+  document.getElementById("delete-modal-msg").textContent = _t("确定要删除模型 \"") + modelId + _t("\" 吗？删除后无法恢复。") + _t("将同时删除对应的 Docker 镜像及直连节点上的模型副本。");
   modal.style.display = "flex";
   modal.dataset.modelId = modelId;
 }
@@ -1119,12 +1134,18 @@ function hideDeleteConfirm() {
 
 async function handleDelete(modelId) {
   try {
-    await invoke()("delete_local_model", { modelId: modelId });
+    const msg = await invoke()("delete_local_model", { modelId: modelId });
     const idx = S().localModels.findIndex(function(m) { return m.model_id === modelId; });
     if (idx !== -1) S().localModels.splice(idx, 1);
     delete S().partFiles[modelId];
     renderModelTable();
+    if (msg) showToast(String(msg), false);
   } catch (e) {
+    // 本机已删除但远端节点删除失败时，也刷新本地列表，避免残留已删除的卡片
+    try {
+      S().localModels = await invoke()("scan_local_models");
+      renderModelTable();
+    } catch (_) {}
     showToast(_t("删除失败: ") + e);
   }
 }

@@ -394,6 +394,7 @@ docker run --rm --entrypoint tf-dsv41 "tensorfold-dsv41:dsv41-mul1-tp2-$HASH" --
 
 - `stop_model`：沿用现有 `begin_stop` / `StopGuard` / `model-stopped` 流程。TensorFold：先本地 `docker stop/rm` rank0（整体 20s 限时），随后用 `docker container inspect` 复核容器已移除（超时/失败不能假装已停；未确认移除 → Err 保留运行态、不动 worker/sidecar，可重试或手动 `docker rm -f`）；确认移除后再 `stop_remote_containers` 停 worker rank1 + `cleanup_tensorfold_sidecars`（rm vision 本地与 worker、abort 看门狗、清 `tensorfold_busy`、清 join 句柄）。启动期间运行态已发布，`stop_model` 可用于取消启动（启动流程检测到取消后回滚并返回 Err「启动已取消（收到停止请求）」）。其它多机引擎保持原顺序（先远端后本地）。
 - `cleanup_processes`（SIGINT/SIGTERM）：沿用现有按 `-rank-0` 停各节点 rank；若 `base.starts_with("adm-tensorfold-")` 追加本机 + worker `docker rm -f adm-tensorfold-<model_id>-vision`。
+- 删除模型（模型列表「删除」→ `delete_local_model`）：本机删除 `<data>/models/<model_id>` 后，同时删除清单 `engine_image` 对应的本机 Docker 镜像（若同一镜像仍被其它本地存在的模型共用则保留），并 SSH 删除 worker 的 `<node.model_dir>/<model_id>`（默认 `/home/<user>/models/<model_id>`，与 §4.3 主权重目录同一规则；worker 无该目录视为无需删除）及 worker 上的同一镜像（自动探测免密 sudo）；成功返回摘要；本机已删除但镜像或 worker 删除失败时返回错误（列出失败项与原因，可手动清理残留目录 / 镜像）。TensorFold 缓存（Engram / 资产 / prepared / sessions / cache）不随删除清理（重新准备可复用）。
 - 日志落盘统一由 `model_log` 保证，无需额外 gz 归档。
 
 ### 5.5 链路探测（双轨 RoCEv2：移植上游 `nodes.sh` 的 `link_info` / `rails` / `rail_info` / `rail_ping` / `probe_rails`）

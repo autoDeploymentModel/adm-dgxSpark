@@ -268,6 +268,7 @@ const EN = {
   "正在停止中...": "Stopping...",
   "确定要删除模型 \"": "Delete model \"",
   "\" 吗？删除后无法恢复。": "\"? This cannot be undone.",
+  "将同时删除对应的 Docker 镜像及直连节点上的模型副本。": " The corresponding Docker image and the model copy on the direct-connected node will also be deleted.",
   "下载失败 [": "Download failed [",
   "]: ": "]: ",
   "模型错误 [": "Model error [",

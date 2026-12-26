@@ -319,6 +319,8 @@ pub async fn download_model(ctx: &Ctx, args: DownloadModelArgs) -> Result<(), Ap
 
 \* `open_log_dir` 改为返回日志目录路径字符串（`Result<String, AppError>`），不再调用 `xdg-open`；`logout_current_user` 从注册表移除（调用返回 501，前端按钮删除）。
 
+> `delete_local_model` 返回 `Result<String, AppError>`：删除本机 `<data>/models/<modelId>`（及同名 `.gguf`）后，按清单 `engine_image`（空回退 `vllm_image`）删除对应 Docker 镜像（本机 `docker rmi`；若同一镜像仍被其它本地存在的模型共用则保留并在摘要中说明），再按 `multi_node_args.nodes` 遍历非本机节点（`is_self=false` 且 IP 非空），SSH 删除 `<node.model_dir>/<modelId>`（`model_dir` 留空默认 `/home/<ssh_user>/models/<modelId>`，与 `sync_model_to_remote` / 多机 / TensorFold worker 目录规则一致）及该节点上的同一镜像（远端自动探测免密 sudo）；成功返回摘要（镜像 / 远端节点删除范围），本机已删除但镜像或远端失败返回错误（列出失败项与原因）。`modelId` 须为单一安全路径组件（拒绝空值、`.` / `..` 与路径分隔符）。
+
 ### 6.3 事件发布点
 
 - 全部 `app.emit(...)` → `ctx.emit(...)`，共 45 处 `model-log` + 其余 10 类事件（分布：`model_list.rs` 约 87 处调用点、`dgx_deploy.rs` 43 处、`settings.rs` 的 `pipe_emit`、`platform.rs` 1 处、`logger.rs` 1 处）。

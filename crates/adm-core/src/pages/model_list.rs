@@ -5805,11 +5805,174 @@ pub async fn stop_model(app: Arc<Ctx>, state: Arc<Ctx>) -> Result<(), AppError> 
 
     Ok(())
 }
+/// 校验 model_id 为单一安全路径组件：本地删除目录拼接与远端 `rm -rf` 都以它作为最后一段，
+/// 拒绝空值、`.` / `..` 与路径分隔符，避免越级删除。
+fn validate_model_id_component(model_id: &str) -> Result<(), AppError> {
+    if model_id.is_empty()
+        || model_id == "."
+        || model_id == ".."
+        || model_id.contains('/')
+        || model_id.contains('\\')
+        || model_id.contains('\0')
+    {
+        bail!("非法模型 ID: {}", model_id);
+    }
+    Ok(())
+}
+
+/// 模型清单条目的有效镜像：`engine_image` 优先，空则回退旧字段 `vllm_image`。
+fn model_effective_image(m: &RemoteModel) -> String {
+    let e = m.engine_image.trim();
+    if !e.is_empty() {
+        e.to_string()
+    } else {
+        m.vllm_image.trim().to_string()
+    }
+}
+
+/// 本地是否仍有该模型的目录 / 单文件（用于判断共享镜像是否还被其它本地模型使用）。
+fn local_model_present(models_dir: &std::path::Path, model_id: &str) -> bool {
+    models_dir.join(model_id).exists() || models_dir.join(format!("{}.gguf", model_id)).exists()
+}
+
+/// 与 `image` 相同且本地仍存在的其它模型（删除本模型时用于决定镜像是否保留）。
+fn shared_image_models(
+    list: &[RemoteModel],
+    model_id: &str,
+    image: &str,
+    local_exists: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    list.iter()
+        .filter(|m| {
+            m.model_id != model_id
+                && model_effective_image(m) == image
+                && local_exists(m.model_id.as_str())
+        })
+        .map(|m| m.model_id.clone())
+        .collect()
+}
+
+/// 远端清理脚本：删除模型目录（及同名 `.gguf`）与对应 Docker 镜像（`image=None` 时只删目录）。
+/// 输出 `DELETE:REMOVED|DELETE:ABSENT` 与 `IMG:REMOVED|IMG:ABSENT`，失败输出 `DELETE:FAILED` /
+/// `IMG:FAILED` 并把错误写 stderr。远端镜像命令自动探测免密 sudo 选择 `sudo -n docker` / `docker`。
+fn remote_model_cleanup_script(model_dir: &str, image: Option<&str>) -> String {
+    let d = crate::common::ssh::quote_remote_path(model_dir);
+    let g = crate::common::ssh::quote_remote_path(&format!("{}.gguf", model_dir));
+    let mut script = format!(
+        "if [ -e {d} ] || [ -e {g} ]; then \
+         if rm -rf -- {d} {g}; then \
+         if [ ! -e {d} ] && [ ! -e {g} ]; then echo DELETE:REMOVED; else echo DELETE:FAILED; fi; \
+         else echo DELETE:FAILED; fi; \
+         else echo DELETE:ABSENT; fi",
+        d = d,
+        g = g
+    );
+    if let Some(img) = image.map(str::trim).filter(|s| !s.is_empty()) {
+        let q = crate::common::ssh::sh_quote(img);
+        script.push_str(&format!(
+            "; dk=docker; if sudo -n true 2>/dev/null; then dk='sudo -n docker'; fi; \
+             if $dk image inspect {q} >/dev/null 2>&1; then \
+             if $dk rmi {q}; then echo IMG:REMOVED; else echo IMG:FAILED; fi; \
+             else echo IMG:ABSENT; fi",
+            q = q
+        ));
+    }
+    script
+}
+
+/// 远端失败细节：优先 stderr，其次 stdout（排除纯标记行）；压成单行并截断，避免大段输出塞进错误提示。
+fn remote_failure_detail(stdout: &str, stderr: &str, fallback: &str) -> String {
+    let compact = |raw: &str| -> String {
+        let one = raw
+            .replace(|c: char| c == '\r' || c == '\n', " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if one.chars().count() > 300 {
+            format!("{}…", one.chars().take(300).collect::<String>())
+        } else {
+            one
+        }
+    };
+    let stderr_trim = stderr.trim();
+    if !stderr_trim.is_empty() {
+        return compact(stderr_trim);
+    }
+    let detail: Vec<&str> = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && *l != "DELETE:FAILED" && *l != "IMG:FAILED")
+        .collect();
+    if detail.is_empty() {
+        fallback.to_string()
+    } else {
+        compact(&detail.join(" "))
+    }
+}
+
+/// 本机镜像是否存在；docker 不可用 / 权限异常等返回 Err（区别于「镜像不存在」）。
+async fn local_image_exists_strict(image: &str) -> Result<bool, String> {
+    let mut c = crate::common::utils::platform::docker_cmd_tokio();
+    c.args(["image", "inspect", image])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    match tokio::time::timeout(std::time::Duration::from_secs(20), c.output()).await {
+        Ok(Ok(o)) if o.status.success() => Ok(true),
+        Ok(Ok(o)) => {
+            let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            if err.is_empty() || err.contains("No such image") || err.contains("No such object") {
+                Ok(false)
+            } else {
+                Err(err)
+            }
+        }
+        Ok(Err(e)) => Err(format!("docker 执行失败: {}", e)),
+        Err(_) => Err("docker image inspect 超时（20s）".to_string()),
+    }
+}
+
+/// 删除本机镜像（不存在视为成功并返回 false）；返回是否实际删除，失败返回错误详情。
+async fn remove_local_docker_image(image: &str) -> Result<bool, String> {
+    if !local_image_exists_strict(image).await? {
+        return Ok(false);
+    }
+    let mut c = crate::common::utils::platform::docker_cmd_tokio();
+    c.args(["rmi", image])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    match tokio::time::timeout(std::time::Duration::from_secs(120), c.output()).await {
+        Ok(Ok(o)) if o.status.success() => Ok(true),
+        Ok(Ok(o)) => {
+            let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            let out = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            if !err.is_empty() {
+                Err(err)
+            } else if !out.is_empty() {
+                Err(out)
+            } else {
+                Err("docker rmi 失败".to_string())
+            }
+        }
+        Ok(Err(e)) => Err(format!("docker rmi 执行失败: {}", e)),
+        Err(_) => Err("docker rmi 超时（120s）".to_string()),
+    }
+}
+
+/// 删除本地模型：`<data>/models/<model_id>`（目录）与 `<model_id>.gguf`；同时删除对应 Docker 镜像
+/// （本机 + 设置页 `multi_node_args.nodes` 非本机节点；镜像仍被其它本地模型共用时保留），
+/// 并删除非本机节点的模型副本（worker 目录规则与 multi-node / TensorFold 一致：
+/// `NodeInfo.model_dir` 为根目录，留空默认 `/home/<ssh_user>/models`）。
+/// 返回摘要文案；本机已删除但镜像 / 远端失败时返回错误（列出失败项）。
 pub async fn delete_local_model(
     _app: Arc<Ctx>,
     state: Arc<Ctx>,
     model_id: String,
-) -> Result<(), AppError> {
+) -> Result<String, AppError> {
+    validate_model_id_component(&model_id)?;
     {
         let running_id = state.running_model_id.lock().map_err(|e| e.to_string())?;
         if let Some(ref rid) = *running_id {
@@ -5834,7 +5997,192 @@ pub async fn delete_local_model(
             .map_err(|e| format!("删除模型文件失败: {}", e))?;
     }
 
-    Ok(())
+    let mut failures: Vec<String> = Vec::new();
+
+    // ===== 对应 Docker 镜像：本机 + 直连节点一并删除（仍被其它本地模型共用时保留） =====
+    let mut image_to_delete: Option<String> = None;
+    let mut image_note: Option<String> = None;
+    let mut image_removed_local = false;
+    let mut image_removed_ips: Vec<String> = Vec::new();
+    if let Ok(list) = fetch_model_list().await {
+        if let Some(me) = list.iter().find(|m| m.model_id == model_id) {
+            let image = model_effective_image(me);
+            if !image.is_empty() {
+                let shared =
+                    shared_image_models(&list, &model_id, &image, |id| local_model_present(&models_dir, id));
+                if !shared.is_empty() {
+                    let note = format!("镜像 {} 仍被 {} 使用，已保留", image, shared.join("、"));
+                    crate::common::utils::logger::write_log("INFO", "MODEL", &format!("[{}] {}", model_id, note));
+                    image_note = Some(note);
+                } else {
+                    image_to_delete = Some(image);
+                }
+            }
+        }
+    }
+    if let Some(image) = image_to_delete.as_deref() {
+        match remove_local_docker_image(image).await {
+            Ok(true) => {
+                image_removed_local = true;
+                crate::common::utils::logger::write_log(
+                    "INFO",
+                    "MODEL",
+                    &format!("[{}] 已删除本机镜像 {}", model_id, image),
+                );
+            }
+            Ok(false) => {
+                crate::common::utils::logger::write_log(
+                    "INFO",
+                    "MODEL",
+                    &format!("[{}] 本机未找到镜像 {}，无需删除", model_id, image),
+                );
+            }
+            Err(e) => {
+                let msg = format!("本机镜像 {} 删除失败: {}", image, e);
+                crate::common::utils::logger::write_log("WARN", "MODEL", &format!("[{}] {}", model_id, msg));
+                failures.push(msg);
+            }
+        }
+    }
+
+    // ===== 直连节点（worker）：同步删除模型副本与对应镜像 =====
+    let (mn, _) = load_multi_node_config(&state);
+    let key: Option<String> = if mn.ssh_key_path.trim().is_empty() {
+        None
+    } else {
+        Some(mn.ssh_key_path.trim().to_string())
+    };
+    let mut removed_ips: Vec<String> = Vec::new();
+    for (rank, node) in mn.nodes.iter().enumerate() {
+        if node.is_self {
+            continue;
+        }
+        let ip = node.ip.trim();
+        if ip.is_empty() {
+            continue;
+        }
+        let precheck = crate::common::ssh::validate_host(ip)
+            .and_then(|_| crate::common::ssh::validate_ssh_user(&node.ssh_user));
+        if let Err(e) = precheck {
+            let msg = format!("远端节点 {}（rank {}）配置无效: {}", ip, rank, e);
+            crate::common::utils::logger::write_log("WARN", "MODEL", &format!("[{}] {}", model_id, msg));
+            failures.push(msg);
+            continue;
+        }
+        let remote_dir = effective_remote_model_dir(&node.model_dir, &node.ssh_user, &model_id);
+        let script = remote_model_cleanup_script(&remote_dir, image_to_delete.as_deref());
+        let port = if node.ssh_port == 0 { 22 } else { node.ssh_port };
+        match crate::common::ssh::ssh_run(
+            ip,
+            &node.ssh_user,
+            port,
+            key.as_deref(),
+            &script,
+            std::time::Duration::from_secs(180),
+        )
+        .await
+        {
+            Ok((ok, out, err)) => {
+                if !ok {
+                    let detail = remote_failure_detail(&out, &err, "远端命令执行失败");
+                    let msg = format!("远端节点 {} 删除失败: {}", ip, detail);
+                    crate::common::utils::logger::write_log(
+                        "WARN",
+                        "MODEL",
+                        &format!("[{}] {}（目录 {}）", model_id, msg, remote_dir),
+                    );
+                    failures.push(msg);
+                    continue;
+                }
+                if out.contains("DELETE:REMOVED") {
+                    crate::common::utils::logger::write_log(
+                        "INFO",
+                        "MODEL",
+                        &format!("[{}] 已删除远端节点 {} 模型目录 {}", model_id, ip, remote_dir),
+                    );
+                    removed_ips.push(ip.to_string());
+                } else if out.contains("DELETE:ABSENT") {
+                    crate::common::utils::logger::write_log(
+                        "INFO",
+                        "MODEL",
+                        &format!("[{}] 远端节点 {} 未找到模型目录 {}，无需删除", model_id, ip, remote_dir),
+                    );
+                } else {
+                    let fallback = format!("远端目录仍存在（{}）", remote_dir);
+                    let detail = remote_failure_detail(&out, &err, &fallback);
+                    let msg = format!("远端节点 {} 删除失败: {}", ip, detail);
+                    crate::common::utils::logger::write_log(
+                        "WARN",
+                        "MODEL",
+                        &format!("[{}] {}（目录 {}）", model_id, msg, remote_dir),
+                    );
+                    failures.push(msg);
+                }
+                if let Some(image) = image_to_delete.as_deref() {
+                    if out.contains("IMG:REMOVED") {
+                        crate::common::utils::logger::write_log(
+                            "INFO",
+                            "MODEL",
+                            &format!("[{}] 已删除远端节点 {} 镜像 {}", model_id, ip, image),
+                        );
+                        image_removed_ips.push(ip.to_string());
+                    } else if out.contains("IMG:ABSENT") {
+                        crate::common::utils::logger::write_log(
+                            "INFO",
+                            "MODEL",
+                            &format!("[{}] 远端节点 {} 未找到镜像 {}，无需删除", model_id, ip, image),
+                        );
+                    } else {
+                        let fallback = format!("远端镜像 {} 仍存在", image);
+                        let detail = remote_failure_detail(&out, &err, &fallback);
+                        let msg = format!("远端节点 {} 镜像 {} 删除失败: {}", ip, image, detail);
+                        crate::common::utils::logger::write_log(
+                            "WARN",
+                            "MODEL",
+                            &format!("[{}] {}", model_id, msg),
+                        );
+                        failures.push(msg);
+                    }
+                }
+            }
+            Err(e) => {
+                let msg = format!("远端节点 {} 删除失败: {}", ip, e);
+                crate::common::utils::logger::write_log(
+                    "WARN",
+                    "MODEL",
+                    &format!("[{}] {}（目录 {}）", model_id, msg, remote_dir),
+                );
+                failures.push(msg);
+            }
+        }
+    }
+    if !failures.is_empty() {
+        bail!("本机模型已删除，但{}", failures.join("；"));
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(image) = image_to_delete.as_deref() {
+        let mut where_: Vec<String> = Vec::new();
+        if image_removed_local {
+            where_.push("本机".to_string());
+        }
+        for ip in &image_removed_ips {
+            where_.push(format!("远端 {}", ip));
+        }
+        if !where_.is_empty() {
+            parts.push(format!("镜像 {} 已删除（{}）", image, where_.join("、")));
+        }
+    }
+    if !removed_ips.is_empty() {
+        parts.push(format!("远端节点 {} 模型副本已删除", removed_ips.join("、")));
+    }
+    if let Some(note) = image_note {
+        parts.push(note);
+    }
+    Ok(if parts.is_empty() {
+        format!("模型 {} 已删除", model_id)
+    } else {
+        format!("模型 {} 已删除；{}", model_id, parts.join("；"))
+    })
 }
 pub async fn get_model_status(state: Arc<Ctx>) -> Result<ModelStatus, AppError> {
     let pid = *state
@@ -6039,5 +6387,88 @@ mod tests {
             assert!(!id.is_empty(), "model_id 不能为空");
             assert!(ids.insert(id.to_string()), "model_id 重复: {}", id);
         }
+    }
+
+    /// 模型 ID 必须是单一安全路径组件（本地删除拼接与远端 rm -rf 共用）
+    #[test]
+    fn delete_model_id_component_validation() {
+        assert!(validate_model_id_component("DeepSeek-V4.1-Flash-1214").is_ok());
+        for bad in ["", ".", "..", "../x", "a/b", "a\\b", "x\0y"] {
+            assert!(validate_model_id_component(bad).is_err(), "应拒绝: {:?}", bad);
+        }
+    }
+
+    /// 远端清理脚本：目录 / 同名 .gguf / 镜像均经单引号转义，~ 前缀保留在引号外可展开；
+    /// 未指定镜像时脚本不含 docker 命令
+    #[test]
+    fn remote_model_cleanup_script_quotes_paths() {
+        let s = remote_model_cleanup_script("/home/user/models/M1", None);
+        assert!(
+            s.contains("rm -rf -- '/home/user/models/M1' '/home/user/models/M1.gguf'"),
+            "脚本: {}",
+            s
+        );
+        assert!(s.contains("DELETE:REMOVED") && s.contains("DELETE:ABSENT") && s.contains("DELETE:FAILED"));
+        assert!(!s.contains("rmi"), "无镜像时不应带 docker 清理: {}", s);
+
+        let s = remote_model_cleanup_script("~/models/M1", Some("reg.example/ns/img:tag"));
+        assert!(s.contains("rm -rf -- ~/'models/M1' ~/'models/M1.gguf'"), "脚本: {}", s);
+        assert!(s.contains("image inspect 'reg.example/ns/img:tag'"), "脚本: {}", s);
+        assert!(s.contains("rmi 'reg.example/ns/img:tag'"), "脚本: {}", s);
+        assert!(s.contains("IMG:REMOVED") && s.contains("IMG:ABSENT") && s.contains("IMG:FAILED"));
+        assert!(s.contains("sudo -n true") && s.contains("dk='sudo -n docker'"), "脚本: {}", s);
+
+        let s = remote_model_cleanup_script("/data/it's a model", Some("img'x"));
+        assert!(s.contains("'/data/it'\\''s a model'"), "单引号需转义: {}", s);
+        assert!(s.contains("'img'\\''x'"), "镜像单引号需转义: {}", s);
+    }
+
+    /// 远端失败详情：优先 stderr、压成单行并截断；只有失败标记时回退可读文案
+    #[test]
+    fn remote_failure_detail_prefers_stderr() {
+        assert_eq!(
+            remote_failure_detail(
+                "DELETE:FAILED\n",
+                "rm: cannot remove '/x': Permission denied\n",
+                "远端目录仍存在（/x）"
+            ),
+            "rm: cannot remove '/x': Permission denied"
+        );
+        assert_eq!(
+            remote_failure_detail("DELETE:FAILED\n", "", "远端目录仍存在（/x）"),
+            "远端目录仍存在（/x）"
+        );
+        assert_eq!(
+            remote_failure_detail("IMG:FAILED\n", "", "远端镜像 img 仍存在"),
+            "远端镜像 img 仍存在"
+        );
+        let long = "e".repeat(400);
+        let d = remote_failure_detail("", &long, "fallback");
+        assert_eq!(d.chars().count(), 301, "超长应截断到 300 字符 + 省略号");
+        assert!(d.ends_with('…'));
+    }
+
+    /// 删除模型时：共享同一镜像且本地仍存在的其它模型会阻止镜像被删
+    #[test]
+    fn shared_image_models_detects_local_siblings() {
+        let list: Vec<RemoteModel> = serde_json::from_str(
+            r#"[
+                {"model_id":"Base","engine_image":"img:1"},
+                {"model_id":"Sibling","vllm_image":"img:1"},
+                {"model_id":"Unique","engine_image":"img:2"},
+                {"model_id":"SiblingMissing"}
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(model_effective_image(&list[0]), "img:1");
+        assert_eq!(model_effective_image(&list[1]), "img:1");
+        assert_eq!(model_effective_image(&list[2]), "img:2");
+        assert_eq!(model_effective_image(&list[3]), "");
+        let shared = shared_image_models(&list, "Base", "img:1", |id| id == "Sibling");
+        assert_eq!(shared, vec!["Sibling".to_string()]);
+        let none = shared_image_models(&list, "Base", "img:1", |_| false);
+        assert!(none.is_empty());
+        let unique = shared_image_models(&list, "Unique", "img:2", |_| true);
+        assert!(unique.is_empty(), "唯一镜像不应命中其它模型");
     }
 }
